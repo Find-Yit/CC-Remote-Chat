@@ -41,6 +41,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "default_base_url": "",
     # 防休眠（ccr/keepawake.py，SPEC §12.2）：有会话在干活时运行 /usr/bin/caffeinate -i，阻止 Mac 空闲睡眠
     "keep_awake": True,
+    # 自动归档（ccr/autoarchive.py，SPEC §15.4）：「项目」里这么多天没有活动且空闲的会话移到「历史会话」；0 = 关闭（7–365）
+    "auto_archive_days": 30,
 }
 
 PERMISSION_MODES = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions", "dontAsk"]
@@ -137,6 +139,9 @@ def _validate_field(key: str, value: Any) -> Any:
         return _as_bool(key, value)
     if key == "keep_awake":
         return _as_bool(key, value)
+    if key == "auto_archive_days":
+        from . import autoarchive as ccr_archive   # 延迟导入（与 api_keys 相同）
+        return ccr_archive.validate_days(value)
     if key == "notify_sound":
         # 只接受 /System/Library/Sounds 下真实存在的 .aiff 文件名（不含扩展名）
         return _notify().validate_sound(value)

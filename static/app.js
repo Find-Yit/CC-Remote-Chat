@@ -38,6 +38,9 @@ import { SessionFind, installFindKeys } from './finder.js';   // 会话内查找
 import { ToolTiers, keepReading } from './toolview.js';      // 工具调用显示档位（全部 / 隐藏成功的 / 全部隐藏 / 只看对话）
 import { QuoteStore, QuoteBar, QuotePicker, composeMessage, isCommandText } from './quote.js';   // 引用回复（选中文字 → 引用条 → 发送时 > …）
 import { setWidthWrapper } from './chatwidth.js';   // 聊天宽度（设置里切换；首帧由 theme.js 写好）
+import { SidebarResizer, dockedWidth } from './sidebarwidth.js';   // 侧栏右缘拖拽改宽度（手机远程访问不启用；首帧由 theme.js 写好）
+import { applyServerUI, historyTargetFor } from './serverui.js';   // 没配置服务器（config.host 为空）时隐藏作业号面板等（SPEC §15.5）
+import { ArchiveNotice, archivedTag } from './autoarchive.js';   // 自动归档的提示与「已归档」标签（SPEC §15.4）
 
 const $ = (id) => document.getElementById(id);
 const api = new Api({ onAuthLost: (msg) => showAuthLost(msg) });
@@ -188,10 +191,12 @@ const state = createState({
   onModelInfo: () => scheduleUI(),
   onSubagent: (s, aid, added, reset) => { if (saUI) saUI.onUpdate(s, aid, added, reset); if (pvPanel) pvPanel.onSessionUpdate(s); scheduleUI(); },
   onFlush: minimapFlush,
-  onRemoved: (sid) => dropSession(sid),   // 会话在别的窗口被删除（后端推 app/removed）
+  onRemoved: (sid, data) => { dropSession(sid); archiveNotice.onRemoved(data); },   // 会话在别的窗口被删除 / 被自动归档（后端推 app/removed）
 });
 
 // ====================== 启动 / 登录 / 重置 ======================
+
+const archiveNotice = new ArchiveNotice({ toast });
 
 const AUTH_LOST_TEXT = '会话已失效，请在终端运行 python3 app.py（或打开 CC Remote Chat.app）重新打开窗口';
 
@@ -208,11 +213,14 @@ async function boot() {
   new QuotePicker({ canQuote: () => !!liveSession() && !$('composer').hidden,
     onQuote: (q) => { const s = liveSession(); if (!s) return; quotes.add(s.sid, q); $('input').focus({ preventScroll: true }); } });
   // 聊天宽度（设置里改）：保持阅读位置；宽度变了（含别的标签页改的）小格子按新的留白重新测量
-  setWidthWrapper((apply) => { const s = activeSession(); if (s && s.view) keepReading(s, apply); else apply(); });
+  setWidthWrapper(keepReadingWrap);
   window.addEventListener('ccr:chatw', () => { if (minimap) minimap.measure(); });
   $('composer-stats').appendChild(statsBar.el);
   saUI = new SubagentUI({ api, toast, stopper: new AgentStopper({ api, toast, confirm: confirmDialog }) });
   pvPanel = new PreviewPanel({ host: $('app'), onState: () => updateChgBtn() });
+  // 侧栏右缘拖拽改宽度（SPEC §15.3）：给主区域留够宽度（扣掉停靠的预览面板），拖动中保持时间线的阅读位置（WebKit 没有滚动锚定）。
+  // 手机远程访问：侧栏是抽屉，不创建手柄、不应用保存的宽度
+  if (!REMOTE) new SidebarResizer($('sidebar'), { reserve: () => dockedWidth(pvPanel.root), wrap: keepReadingWrap }).watch(pvPanel.root);
   initViz({ api, getConfig: () => config, toast, panel: pvPanel });
   // CLI 快捷键提示：「转到后台运行」(Ctrl+B Ctrl+B)、「立即发送排队消息」(Ctrl+X Ctrl+S)；按钮与键盘和弦共用同一组动作
   hintBar = new HintBar($('hint-bar'), { onBackground: () => hintAction('background'), onSendNow: () => hintAction('send_now') });
@@ -295,6 +303,7 @@ async function loadAll() {
   config = b.config || {};
   applyConfigUI();
   if (b.update) setUpdate(b.update);
+  archiveNotice.onBootstrap(b.auto_archive);   // 窗口没开着的时候自动归档过：提示一次
   if (b.remote || b.remote_access) setupRemote(b.remote || null);
   state.lastGseq = typeof b.gseq === 'number' ? b.gseq : 0;
 
@@ -371,6 +380,7 @@ async function beforeReconnect() {
     }
     if (b.config) { config = b.config; applyConfigUI(); }
     if (b.update) setUpdate(b.update);
+    archiveNotice.onBootstrap(b.auto_archive);   // 断线期间自动归档过：提示一次
     const alive = new Set((Array.isArray(b.sessions) ? b.sessions : []).map((m) => m && m.sid));
     for (const s of sortedSessions()) if (!alive.has(s.sid)) dropSession(s.sid);
     for (const m of Array.isArray(b.sessions) ? b.sessions : []) {
@@ -583,7 +593,7 @@ function newInProject(g) {
   const local = g.target === 'local';
   openNewSession({
     target: g.target, cwd: g.path, jobid: local ? 'local' : (config.jobid || g.jobid || ''), project: true,
-    project_name: g.name, heading: '在项目「' + truncate(g.name, 24) + '」中新建会话',
+    project_name: g.name, heading: '在项目「' + truncate(g.name, 24) + '」中新建会话', fixed_dir: true,   // 目录 = 项目目录（只读，可「更改…」）
   });
 }
 
@@ -1488,6 +1498,15 @@ function applyConfigUI() {
   const ji = $('jobid-input');
   if (document.activeElement !== ji) ji.value = config.jobid || '';
   $('host-label').textContent = (config.host ? ' @' + config.host : '') + (config.fake ? '（演示模式）' : '');
+  // 没配置服务器：隐藏作业号面板与历史的「服务器 / 本机」切换，历史只看本机（不改记住的偏好；填上 host 后恢复）
+  applyServerUI(config);
+  const ht = historyTargetFor(config, localStorage.getItem('ccr.histTarget'));
+  if (ht !== historyTarget) {
+    historyTarget = ht;
+    historyItems = historyCache[ht];
+    renderHistoryTarget();
+    if (!$('history-pane').hidden) { if (historyItems) renderHistoryList(); else loadHistoryList(); }
+  }
 }
 
 function bindSidebar() {
@@ -1603,6 +1622,7 @@ function renderHistoryList() {
           it.cwd ? h('span', { class: 'mono' }, basename(it.cwd)) : null,
           it.mtime ? h('span', null, fmtRelTime(it.mtime)) : null,
           it.size != null ? h('span', null, fmtSize(it.size)) : null,
+          archivedTag(it),
           it.api_key ? h('span', { class: 'api-tag' + (it.api_key.id ? '' : ' is-default') + (it.api_key.missing ? ' missing' : ''), title: '该会话上次使用的 API' + (it.api_key.missing ? '（已删除）' : '') },
             apiLabel({ jobid: it.target === 'local' ? 'local' : '', launch: { api_key_id: it.api_key.id }, api_key_name: it.api_key.name, api_key_missing: it.api_key.missing }, { short: true })) : null)));
     row.addEventListener('click', () => showPreview(it));
@@ -1660,6 +1680,7 @@ async function continueHistory(it) {
     api_key_id: k && k.id ? k.id : '', api_key_name: k ? (k.name || '') : '',
     api_note: k ? '该会话上次使用：' + (k.id ? last : local ? '默认（本机 settings.json）' : '服务器默认（settings.json）') : '',
     api_missing_text: k && k.missing ? `上次使用的 key「${k.name || k.id}」已删除，请改选` : '',
+    project: !!it.archived,   // 自动归档前它在项目里：续接时默认放回项目（SPEC §15.4）
   });
 }
 
@@ -1750,6 +1771,12 @@ let sizer = null;
 function autosize() {
   if (!sizer) sizer = new AutoSize($('input'), { onChange: keepChatPinned });
   sizer.update();
+}
+
+/** 改布局宽度（聊天宽度、侧栏宽度）时保持当前会话时间线的阅读位置；贴底的继续贴底 */
+function keepReadingWrap(apply) {
+  const s = activeSession();
+  if (s && s.view) keepReading(s, apply); else apply();
 }
 
 /** 时间线上方/下方的高度变了（输入框多一行、快捷键提示条/横幅出现或消失、窗口缩放）：

@@ -36,6 +36,7 @@ from typing import Callable, Optional
 
 from . import api_keys as ccr_api_keys
 from . import attach as ccr_attach
+from . import autoarchive as ccr_archive
 from . import notify as ccr_notify
 from . import opprogress as ccr_op
 from . import remote, stats, subagents, titles, tui_parse, tuiact
@@ -256,6 +257,11 @@ class _Session:
         self.done_pending_since: Optional[float] = None   # 满足条件的起点（monotonic）；None = 当前不满足
         # 最近一次确认"需要操作"（与提示音同一个判定，见 _on_notify_event）的时间：原生窗口的系统通知用（SPEC §12.1）
         self.attn_at: Optional[float] = None
+        # 自动归档（ccr/autoarchive.py，SPEC §15.4）：chat_at = transcript 主线条目最晚的时间，touched_at = 最近一次用户操作
+        # （发键 / 粘贴 / 启动 claude）；随 sessions.json 持久化。archived = 正在被自动归档（app/removed 的 data.archived）
+        self.chat_at: Optional[float] = None
+        self.touched_at: Optional[float] = None
+        self.archived: Optional[dict] = None
         # 重启 / 续接 / 新建 / 换 API 重启的阶段进度（meta.op，见 ccr.opprogress）；只在内存里，不落盘
         self.op: Optional[dict] = None
         self.op_timer: Optional[threading.Timer] = None
@@ -1251,6 +1257,8 @@ class SessionManager:
             if self._link_state(jobid) == "ended":
                 raise OpError("作业 %s 已结束" % jobid, code="job_ended")
             raise LinkNotReady("与%s的连接未就绪，请稍后重试" % _place(jobid))
+        if op in ccr_archive.TOUCH_OPS:   # 发键 / 粘贴 / 启动 claude = 用户操作：自动归档的「最近活动」
+            ccr_archive.touch(self._sessions.get(params.get("sid")))
         try:
             return link.request(op, timeout=timeout, **params)
         except OpError:
@@ -1305,6 +1313,7 @@ class SessionManager:
                             s.tx_conv.add(sid_c)
                     if entries:
                         s.last_activity = time.time()
+                        ccr_archive.note_transcript(s, entries)
                     if reset:
                         s.subs.clear()   # 子代理随主 transcript 一起从头重建（node agent 会重发）
                     changed = s.subs.absorb_main(entries)
@@ -3336,11 +3345,12 @@ class SessionManager:
         except Exception:  # noqa: BLE001
             log.exception("清理旧作业 %s 失败（忽略）", jobid)
 
-    def remove(self, sid, force: bool = False) -> dict:
+    def remove(self, sid, force: bool = False, closer=None) -> dict:
+        """closer：代替 _close_session 的关闭方式（自动归档：不发键，只结束 tmux 会话，见 ccr/autoarchive.py）。"""
         s = self._get(sid)
         try:
             with self._op(s, timeout=60):
-                self._close_session(s, force=bool(force))
+                (closer or self._close_session)(s, force=bool(force))
         except OpError:
             if not force:
                 raise
@@ -3376,7 +3386,10 @@ class SessionManager:
             s.sa_env = {}
             s.screen_env = None
             self._gseq += 1
-            env = {"gseq": self._gseq, "sid": s.sid, "ts": time.time(), "kind": "app", "data": {"type": "removed"}}
+            data = {"type": "removed"}
+            if s.archived:
+                data["archived"] = dict(s.archived)   # 自动归档（前端提示「已自动归档 N 个…」）
+            env = {"gseq": self._gseq, "sid": s.sid, "ts": time.time(), "kind": "app", "data": data}
             dead = [sub for sub in self._subs if not sub._offer(env)]
             for sub in dead:
                 self._subs.remove(sub)
@@ -3451,7 +3464,8 @@ class SessionManager:
             m = s.meta()
             m.pop("op", None)
             return {"meta": m, "attached": bool(s.attached and not s.exited), "exited": bool(s.exited),
-                    "seen_base": dict(s.seen_base), "done_pending": bool(s.done_pending)}
+                    "seen_base": dict(s.seen_base), "done_pending": bool(s.done_pending),
+                    "activity": ccr_archive.dump(s)}
 
     def _persist_loop(self) -> None:
         while not self._persist_stop:
@@ -3548,6 +3562,7 @@ class SessionManager:
             setattr(s, k, float(v) if ok else None)
         if s.done_at is None:
             s.seen_at = None
+        ccr_archive.load(s, rec.get("activity"))   # 自动归档的最近活动（旧记录没有：先用 last_activity 兜底）
         if v2:
             la = m.get("launch") if isinstance(m.get("launch"), dict) else {}
             kid = la.get("api_key_id")

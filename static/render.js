@@ -50,7 +50,7 @@ export function createState(opts = {}) {
     onModelInfo: opts.onModelInfo || null,
     onSubagent: opts.onSubagent || null,
     onFlush: opts.onFlush || null,   // 条目写进 DOM / 补渲染之后（左侧 prompt 小格子据此重建，见 minimap.js）
-    onRemoved: opts.onRemoved || null,   // 后端推来 app/removed（会话在别处被删除）：(sid) => 移除界面
+    onRemoved: opts.onRemoved || null,   // 后端推来 app/removed（会话在别处被删除 / 被自动归档）：(sid, data) => 移除界面
     removed: new Set(),   // 本页已删除的 sid（sid 是随机的、不会复用）：之后到达的任何事件都不能把它"复活"
   };
 }
@@ -110,7 +110,7 @@ export function applyEnvelope(state, env) {
   if (typeof env.gseq === 'number' && env.gseq > state.lastGseq) state.lastGseq = env.gseq;
   if (env.kind === 'app' && env.data && env.data.type === 'removed') {
     // 会话已在后端删除（可能是别的窗口删的）：不经暂存，立即移除
-    if (state.sessions.has(env.sid) && state.onRemoved) state.onRemoved(env.sid);   // 先让界面清理（视图、定时器…）
+    if (state.sessions.has(env.sid) && state.onRemoved) state.onRemoved(env.sid, env.data);   // 先让界面清理（视图、定时器…）；data.archived = 自动归档
     forgetSession(state, env.sid);
     return null;
   }

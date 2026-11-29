@@ -7,6 +7,7 @@ import { updateSettingsField } from './update.js';
 import { BASE_URL_RE, setDefaultBaseUrl, loadUsage } from './apikeys.js';
 import { sysNotifySection } from './sysnotify.js';   // 系统通知（只在原生窗口里可用，SPEC §12.1）
 import { keepAwakeSection } from './keepawake.js';   // 防休眠（SPEC §12.2）
+import { autoArchiveSection } from './autoarchive.js';   // 自动归档（SPEC §15.4）
 import { chatWidthField } from './chatwidth.js';   // 聊天宽度（只存在本机 localStorage，立即生效）
 
 // dmg 版自动更新：app.js 在后端开启了自动更新时调用（之后设置弹窗多一节「更新」）；没调用时与以前完全相同
@@ -104,6 +105,7 @@ export function settingsDialog(api, { config, onSaved }) {
 
     const sysn = sysNotifySection();
     const kawake = keepAwakeSection(api, { config: cfg, save, getConfig: () => cfg });
+    const aarch = autoArchiveSection(api, { config: cfg, save, getConfig: () => cfg });
     const body = h('div', { class: 'form-grid' },
       h('div', { class: 'field' }, h('label', { class: 'field-label' }, '服务器（SSH 主机别名）'), hostInput,
         h('div', { class: 'field-hint' }, '服务器会话 = ssh <主机> → srun --jobid=<作业> --overlap（需要 Slurm 集群，且这台 Mac 能免密 ssh 登录）。只用本机模式可以留空。')),
@@ -114,7 +116,7 @@ export function settingsDialog(api, { config, onSaved }) {
         h('div', { class: 'field-hint' }, '/System/Library/Sounds 里的系统声音；默认 Blow')),
       h('div', { class: 'muted small-text' }, '声音由本机后端用 /usr/bin/afplay 播放（服务器会话也在这台 Mac 上响）。app 启动或重连后的首次状态同步不响；同一时刻多个会话最多响一次。'),
       localNote,
-      sysn ? sysn.el : null, kawake.el,
+      sysn ? sysn.el : null, kawake.el, aarch.el,
       h('div', { class: 'field' }, h('label', { class: 'field-label' }, '默认 base_url（API key）'),
         h('div', { class: 'row' }, baseUrl, baseSave),
         h('div', { class: 'field-hint' }, '已保存的 API key 没有单独填写 base_url 时用这个地址：查询近 7 天用量（GET <base_url>/v1/usage），'
@@ -129,7 +131,7 @@ export function settingsDialog(api, { config, onSaved }) {
     const extra = extraSection ? extraSection(api) : null;
     if (extra) body.appendChild(extra.el);
     if (extra && extra.hideTest) test.hidden = true;
-    const dlg = modal({ title: '设置', body, actions: [done], onClose: () => { if (upd) upd.dispose(); if (extra) extra.dispose(); if (sysn) sysn.dispose(); kawake.dispose(); resolve(cfg); } });
+    const dlg = modal({ title: '设置', body, actions: [done], onClose: () => { if (upd) upd.dispose(); if (extra) extra.dispose(); if (sysn) sysn.dispose(); kawake.dispose(); aarch.dispose(); resolve(cfg); } });
     syncDisabled();
     api.get('/api/notify').then((info) => {
       const names = Array.isArray(info.sounds) ? info.sounds : [];

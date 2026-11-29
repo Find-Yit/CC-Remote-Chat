@@ -168,3 +168,19 @@
     if (v === 'wide' || v === 'wider' || v === 'full') document.documentElement.setAttribute('data-chatw', v);
   } catch (e) { /* 隐私模式等 */ }
 })();
+
+// 侧栏宽度（static/sidebarwidth.js，SPEC §15.3）：首帧前按保存的偏好写好 <html> 的 --sb-w，侧栏不会先按 288px 排一遍再变宽。
+// 只在 Mac 上的窗口（127.0.0.1 / localhost）；手机远程访问不应用保存的宽度。夹紧规则同 sidebarwidth.js 的 clampWidth
+// （220–560px、不超过窗口宽度的 40%、主区域至少留 400px；这时还不知道预览面板，app.js 启动后再按它收一次）。
+(function () {
+  'use strict';
+  try {
+    if (['127.0.0.1', 'localhost'].indexOf(location.hostname) < 0) return;
+    var n = Number(localStorage.getItem('ccr.sbw'));
+    if (!isFinite(n) || n <= 0) return;
+    var vw = window.innerWidth || 0;
+    var max = Math.max(220, Math.min(560, Math.floor(vw * 0.4), Math.floor(vw - 400)));
+    var w = Math.min(max, Math.max(220, Math.round(n)));
+    document.documentElement.style.setProperty('--sb-w', w + 'px');
+  } catch (e) { /* 隐私模式等 */ }
+})();

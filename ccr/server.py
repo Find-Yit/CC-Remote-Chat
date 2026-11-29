@@ -172,8 +172,10 @@ class CCRServer:
     def __init__(self, manager, config_store, history: Optional[HistoryService] = None, *,
                  static_dir: Optional[pathlib.Path] = None, port: int = 8765, port_tries: int = 20,
                  dev: bool = False, fixtures_dir: Optional[pathlib.Path] = FIXTURES_DIR, api_keys=None,
-                 updater=None, keepawake=None):
+                 updater=None, keepawake=None, archiver=None):
         self.manager = manager
+        # 自动归档（ccr/autoarchive.py，SPEC §15.4）：app.py 传入；None 时 bootstrap 没有 auto_archive、历史不标「已归档」
+        self.archiver = archiver
         # 防休眠（ccr/keepawake.py，SPEC §12.2）：app.py 传入；None 时 GET /api/keepawake 报告不可用
         self.keepawake = keepawake
         # dmg 版自动更新（ccr/updater.py，SPEC §14.11）：只有内置模式且配置了更新源时才有；None 时 /api/update* 不存在、
@@ -642,6 +644,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 }
                 if app.updater is not None:
                     boot["update"] = app.updater.status()
+                if app.archiver is not None:
+                    boot["auto_archive"] = app.archiver.public()
                 if ra is not None:
                     boot["remote"] = ra.bootstrap_info(getattr(self, "device", None))
                 elif app.remote_access is not None:
@@ -696,8 +700,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     limit = int(lim)
                 except (TypeError, ValueError):
                     raise ApiError(400, "limit 必须是整数") from None
-                return self._send_json(200, self._with_api_keys(
-                    app.history.list_history(limit, **self._target_kw(q("target")))))
+                res = app.history.list_history(limit, **self._target_kw(q("target")))
+                if app.archiver is not None:   # 自动归档的会话：标「已归档」，不在最近 N 条里的也补上（§15.4）
+                    res = app.archiver.merge_history(res, q("target") == "local")
+                return self._send_json(200, self._with_api_keys(res))
             if len(segs) == 2 and segs[0] == "history":
                 return self._send_json(200, app.history.read_history(segs[1], **self._target_kw(q("target"))))
             raise ApiError(404, "接口不存在")

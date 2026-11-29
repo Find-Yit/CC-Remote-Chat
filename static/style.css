@@ -266,12 +266,25 @@ button.chip:hover { border-color: var(--border-strong); color: var(--text); }
 .app { display: flex; height: 100vh; height: 100dvh; overflow: hidden; }
 .sidebar { width: var(--side-w); flex: none; display: flex; flex-direction: column; background: var(--bg-side); border-right: 1px solid var(--border); min-height: 0; }
 .main { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; background: var(--bg); }
+/* 侧栏宽度可拖动（SPEC §15.3，static/sidebarwidth.js）：右缘 8px 手柄（视觉同右侧预览面板的 .pv-resize），宽度 = --sb-w。
+   只在宽窗口生效：≤ 820px 是抽屉（宽度照旧 --side-w / mobile.css），手机远程访问不创建手柄、不写 --sb-w */
+.sb-resize { display: none; }
+@media (min-width: 821px) {
+  .sidebar { position: relative; width: var(--sb-w, var(--side-w)); }
+  .sb-resize { display: block; position: absolute; top: 0; bottom: 0; right: -4px; width: 8px; cursor: col-resize; z-index: 5; touch-action: none; outline: none; }
+  .sb-resize:hover, .sb-resize.dragging { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+  .sb-resize:focus-visible { background: linear-gradient(var(--accent), var(--accent)) center / 2px 100% no-repeat, color-mix(in srgb, var(--accent) 30%, transparent); }   /* 键盘聚焦：中间再加一条实线 */
+}
+:root.remote .sb-resize { display: none; }
+:root.sb-resizing, :root.sb-resizing * { cursor: col-resize !important; -webkit-user-select: none !important; user-select: none !important; }
+:root.sb-resizing iframe { pointer-events: none; }   /* 预览面板里的网页不吃掉拖动中的指针事件 */
 
 /* 侧栏 */
 .side-top { padding: 16px 14px 12px; display: flex; flex-direction: column; gap: 12px; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 14.5px; letter-spacing: .01em; }
 .brand-dot { width: 10px; height: 10px; border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
 .brand { flex-wrap: wrap; row-gap: 0; white-space: nowrap; }
+.brand-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }   /* 侧栏拖窄时名字省略、右侧三个按钮不换行 */
 .host-label { font-weight: 400; font-size: 11.5px; flex-basis: 100%; padding-left: 18px; overflow: hidden; text-overflow: ellipsis; }
 .job-field { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-elev); }
 .job-input { font-size: 15px; font-weight: 600; height: 36px; letter-spacing: .02em; }
@@ -300,6 +313,7 @@ button.chip:hover { border-color: var(--border-strong); color: var(--text); }
 .sess-title { font-size: 13.5px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sess-sub { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 11.5px; color: var(--text-3); margin-top: 2px; }
 .sess-sub .mono { font-size: 11px; }
+.sess-sub > * { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }   /* 长目录名 / 标签单行省略，侧栏多窄都不撑宽 */
 .sess .row-act { position: absolute; right: 6px; top: 6px; opacity: 0; width: 26px; height: 26px; }
 .sess:hover .row-act { opacity: 1; }
 .sess .row-act-2 { right: 34px; }
@@ -1894,3 +1908,21 @@ mark.ccr-find-mark.active { background: var(--find-active-bg); color: var(--find
 .sa-stop.pending, .sa-stopall.pending { opacity: .8; }
 .sa-stop .spin, .sa-stopall .spin { width: 10px; height: 10px; }
 @media (max-width: 520px) { .sa-stop, .sa-stopall { margin-right: 6px; padding: 0 6px; } }
+
+/* ---------- 项目「+」的只读项目目录（static/projdir.js）、自动归档（static/autoarchive.js）、没配置服务器（static/serverui.js）
+   SPEC §15.2「+」/ §15.4 / §15.5。项目目录 = 一块只读的卡片（左侧强调色条，不是输入框）：文件夹图标 + 「项目：名字」+ 完整路径 +「更改…」；
+   历史列表里已归档的条目带一个弱化的「已归档」小标签；设置里自动归档的天数输入。 */
+.proj-dir { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 6px 10px; border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm); background: var(--bg-elev); color: var(--text); }
+.proj-dir .pd-ic { flex: none; width: 14px; height: 14px; color: var(--accent); }
+.proj-dir .pd-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 2px; row-gap: 1px; line-height: 1.4; }
+.proj-dir .pd-name { font-weight: 650; font-size: 13px; overflow-wrap: anywhere; }
+.proj-dir .pd-path { font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.proj-dir .pd-change { flex: none; align-self: center; white-space: nowrap; }
+.arch-tag { flex: none; display: inline-flex; align-items: center; height: 16px; padding: 0 6px; border: 1px solid var(--border-strong); border-radius: 999px;
+  font-size: 10.5px; line-height: 1; color: var(--text-2); background: var(--bg-subtle); }
+.aa-row { align-items: center; gap: 6px; }
+.aa-row .aa-days { width: 84px; flex: none; font-family: var(--mono); }
+.aa-field .aa-cli { margin-top: 2px; }
+.aa-field .aa-err { color: var(--err); font-size: 12.5px; }
+.aa-field .aa-err:empty { display: none; }

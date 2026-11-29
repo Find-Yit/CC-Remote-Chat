@@ -316,6 +316,7 @@ def main(argv=None) -> int:
     # 例如 probe=2,connect=6,keeper=3,boot=4,unreachable=777777（boot = 假 claude 出第一帧前的等待；
     # unreachable = 这些 fake 作业"连不上"，多个用 + 分隔）
     ap.add_argument("--fake-delays", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--archive-delays", default=None, help=argparse.SUPPRESS)   # 自测：自动归档 "first=5,interval=60"（秒）
     if ccr_remote_access is not None:
         ap.add_argument("--remote-pair", action="store_true",
                         help="手机远程访问：生成一个配对码并打印（10 分钟内有效，只能用一次）")
@@ -443,6 +444,9 @@ def main(argv=None) -> int:
     # 防休眠（ccr/keepawake.py）：有会话在干活时 caffeinate -i -w <本进程>；fake 模式只记日志、不起真进程
     from ccr.keepawake import KeepAwake
     keepawake = KeepAwake(store.get, manager.list_sessions, dry_run=args.fake)
+    # 自动归档（ccr/autoarchive.py，SPEC §15.4）：启动 5 分钟后第一次检查，之后每小时一次
+    from ccr.autoarchive import AutoArchiver, parse_delays
+    archiver = AutoArchiver(manager, store.get, data_dir, **parse_delays(args.archive_delays))
     updater = None
     if args.bundled:   # dmg 版自动更新（SPEC §14.11）：.app 里有 UPDATE.json + BUILD 才启用；从源码运行时不创建
         try:
@@ -454,7 +458,7 @@ def main(argv=None) -> int:
             log.exception("自动更新初始化失败，已关闭")
             updater = None
     try:
-        server = CCRServer(manager, store, history, port=args.port, dev=args.dev, keepawake=keepawake,
+        server = CCRServer(manager, store, history, port=args.port, dev=args.dev, keepawake=keepawake, archiver=archiver,
                            **({"updater": updater} if updater is not None else {}))
     except OSError as e:
         log.error("启动服务器失败：%s", e)
@@ -464,6 +468,7 @@ def main(argv=None) -> int:
 
     server.start()
     keepawake.start()
+    archiver.start()
     remote = None
     if ccr_remote_access is not None:   # 只有 <data>/remote.json 开启时才起第二个监听口；失败不影响本机口
         try:
@@ -497,6 +502,7 @@ def main(argv=None) -> int:
         log.info("正在退出：断开与计算节点的连接（远端 claude 保持运行）…")
         if updater is not None:
             updater.stop()
+        archiver.stop()
         if remote is not None:
             remote.shutdown()
         server.shutdown()

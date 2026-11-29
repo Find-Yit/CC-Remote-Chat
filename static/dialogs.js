@@ -3,6 +3,8 @@ import { h, icon, spinner, basename } from './dom.js';
 import { REMOTE } from './api.js';
 import { apiKeySelect, SWITCH_COST_HINT } from './apikeys.js';
 import { initialPerm, savePerm, PERM_SKIP } from './launchprefs.js';
+import { serverTarget, NO_SERVER_HINT } from './serverui.js';   // 没配置服务器（config.host 为空）时禁用「服务器」
+import { projectDirView, fixedDirShown } from './projdir.js';              // 项目「+」：目录显示成只读的项目目录
 
 export const JOBID_RE = /^\d{1,12}(_\d{1,8})?$/;
 // 运行位置：本机 = 特殊 jobid "local"（后端 remote.LOCAL_JOBID）；其余 = 服务器上的 Slurm 作业
@@ -289,6 +291,7 @@ export const LAUNCH_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
  *   target：'server' | 'local'（运行位置；不给 = 上次的选择）。续接历史会话时固定为该历史所在的机器（不能切换）。
  *   project：「放进项目」默认勾不勾（SPEC §15.2：项目的「+」/「新建项目」= true，「新建聊天」/ 从历史续接 = false）；
  *   heading：对话框标题；project_name：项目的显示名（目录没改时提示里用它）。
+ *   fixed_dir：项目标题行的「+」——目录显示成只读的「项目：名字（路径）」+「更改…」，焦点在「创建会话」上（projdir.js）。
  * modelHints: 额外的模型候选（来自最近一次 model_list）
  * 内部 POST /api/sessions（字段见 SPEC §4.2 create；本机 = jobid "local"，SPEC §9），成功后 resolve(meta)；取消 resolve(null)
  */
@@ -299,6 +302,8 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
     const locked = !!preset.resume;   // 续接：claude 的对话记录只在原来那台机器上
     let target = preset.target === 'local' || preset.target === 'server' ? preset.target
       : (isLocalJob(preset.jobid) || !cfg.host ? 'local' : lastTarget());   // 还没设置服务器（设置里的 SSH 主机）时默认本机
+    const srv = serverTarget(cfg, preset);   // 没配置服务器：「服务器」禁用（入口明确要服务器时仍可选，只给提示），默认本机
+    if (srv.disabled && !locked) target = 'local';
     const jobid = h('input', { class: 'input mono', type: 'text', name: 'jobid', 'aria-label': '作业 jobid', value: isLocalJob(preset.jobid) ? (cfg.jobid ?? '') : (preset.jobid ?? cfg.jobid ?? ''), placeholder: '例如 123456', autocomplete: 'off', spellcheck: 'false' });
     const jobsBtn = h('button', { class: 'btn ghost', type: 'button' }, '我的作业');
     jobsBtn.addEventListener('click', () => jobsPopover(api, jobsBtn, (j) => { jobid.value = j; renderTarget(); }));
@@ -307,6 +312,10 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
       server: preset.cwd ?? cfg.default_cwd ?? '~',
       local: preset.cwd ?? '~',
     };
+    // 项目「+」：项目目录只属于项目所在的那台机器；切到另一个运行位置时用那边的默认目录
+    const fixedDir = !!preset.fixed_dir && !locked && typeof preset.cwd === 'string' && !!preset.cwd && (preset.target === 'local' || preset.target === 'server');
+    if (fixedDir) cwdBy[preset.target === 'local' ? 'server' : 'local'] = preset.target === 'local' ? (cfg.default_cwd ?? '~') : '~';
+    let dirFixed = fixedDir;
     const cwd = h('input', { class: 'input mono', type: 'text', name: 'cwd', 'aria-label': '工作目录', value: cwdBy[target], placeholder: '~ 或绝对路径', autocomplete: 'off', spellcheck: 'false' });
     // 浏览：本机 = macOS 自带的"选择文件夹"对话框（Finder 同款，用户要求）；服务器 = 应用内目录浏览（登录节点）。
     // 本机仍保留应用内浏览作为次要入口（小链接）。
@@ -341,7 +350,8 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
     };
     // 运行位置：服务器（作业 J）/ 本机
     const targetHint = h('div', { class: 'field-hint' });
-    const segServer = h('button', { class: 'seg-item target-item', type: 'button', role: 'radio', disabled: locked && target !== 'server' });
+    const segServer = h('button', { class: 'seg-item target-item', type: 'button', role: 'radio', disabled: (locked && target !== 'server') || srv.disabled,
+      title: srv.disabled ? NO_SERVER_HINT : null });
     const segLocal = h('button', { class: 'seg-item target-item', type: 'button', role: 'radio', disabled: locked && target !== 'local' });
     const seg = h('div', { class: 'seg target-seg', role: 'radiogroup', 'aria-label': '运行位置' }, segServer, segLocal);
     const jobField = h('div', { class: 'field' }, h('label', { class: 'field-label' }, '作业 jobid'), h('div', { class: 'row' }, jobid, jobsBtn));
@@ -388,7 +398,7 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
     const renderTarget = () => {
       const local = target === 'local';
       const j = jobid.value.trim();
-      segServer.replaceChildren(icon('server'), '服务器', h('small', { class: 'target-sub' }, j ? '作业 ' + j : '作业 —'));
+      segServer.replaceChildren(icon('server'), '服务器', h('small', { class: 'target-sub' }, srv.disabled ? '未配置' : j ? '作业 ' + j : '作业 —'));
       segLocal.replaceChildren(icon('laptop'), '本机', h('small', { class: 'target-sub' }, '这台 Mac'));
       for (const [b, on] of [[segServer, !local], [segLocal, local]]) {
         b.classList.toggle('on', on);
@@ -398,12 +408,15 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
       targetHint.textContent = locked
         ? '续接只能在这段对话原来所在的' + (local ? '本机' : '服务器') + '上进行（claude 的对话记录不在另一台机器上）'
         : local ? '在这台 Mac 的私有 tmux（-L ' + (cfg.tmux_label || 'ccr') + '）里运行交互式 claude，用你自己的登录 shell 与 ~/.claude 配置（本程序不改任何配置）'
-          : '经 ssh ' + (cfg.host || '登录节点') + ' → srun --overlap 在该作业的计算节点上运行';
+            + (srv.disabled ? '。「服务器」' + NO_SERVER_HINT : '')
+          : srv.hint || '经 ssh ' + (cfg.host || '登录节点') + ' → srun --overlap 在该作业的计算节点上运行';
+      targetHint.classList.toggle('warn', !local && !!srv.hint);
       note.textContent = local
         ? '启动命令 = 你的登录 shell（$SHELL -l -i，与在终端里一样）执行 claude + 上面明确选择的参数；全部留默认就等同于你在终端里直接敲 claude。选了 API key 时额外加 --settings <本机 ~/.cc-remote-chat/keys/ 下的 0600 key 文件>（只覆盖 ANTHROPIC_AUTH_TOKEN 及该 key 的 base_url）。'
         : '启动命令 = claude + 上面明确选择的参数；全部留默认就等同于你直接敲 claude。选了 API key 时额外加 --settings <计算节点上的 0600 key 文件>（只覆盖 ANTHROPIC_AUTH_TOKEN 及该 key 的 base_url）。';
       apiPick.setLocal(local);
       renderBrowse();
+      renderDir();
       renderProj();
     };
     const setTarget = (t) => {
@@ -415,18 +428,29 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
       perm.value = permBy[target];
       err.textContent = '';
       renderTarget();
-      (target === 'server' && !jobid.value.trim() ? jobid : cwd).focus();
+      (target === 'server' && !jobid.value.trim() ? jobid : pdv && !pdv.el.hidden ? ok : cwd).focus();
     };
     segServer.addEventListener('click', () => setTarget('server'));
     segLocal.addEventListener('click', () => setTarget('local'));
     jobid.addEventListener('input', renderTarget);
 
     const field = (label, ...ctl) => h('div', { class: 'field' }, h('label', { class: 'field-label' }, label), h('div', { class: 'row' }, ...ctl));
+    // 工作目录：普通 = 路径框 + 浏览；项目「+」= 只读的「项目：名字（路径）」+「更改…」（点了才回到普通的输入）
+    const cwdRow = h('div', { class: 'row' }, cwd, browse);
+    const pdv = fixedDir ? projectDirView({ name: preset.project_name || basename(String(preset.cwd).replace(/\/+$/, '')) || preset.cwd, path: preset.cwd, target: preset.target,
+      onChange: () => { dirFixed = false; renderTarget(); cwd.focus(); cwd.select(); } }) : null;
+    function renderDir() {
+      if (!pdv) return;
+      const show = fixedDirShown({ fixed: dirFixed, target, projTarget: preset.target, cwd: cwd.value, projPath: preset.cwd });
+      pdv.el.hidden = !show;
+      cwdRow.hidden = show;
+      if (show) inApp.hidden = true;
+    }
     const body = h('div', { class: 'form-grid' },
       preset.resume ? h('div', { class: 'resume-note' }, icon('history'), '将以 --resume 续接历史会话 ', h('code', null, String(preset.resume))) : null,
       h('div', { class: 'field' }, h('label', { class: 'field-label' }, '运行位置'), seg, targetHint),
       jobField,
-      h('div', { class: 'field' }, h('label', { class: 'field-label' }, '工作目录'), h('div', { class: 'row' }, cwd, browse), inApp),
+      h('div', { class: 'field' }, h('label', { class: 'field-label' }, '工作目录'), pdv ? pdv.el : null, cwdRow, inApp),
       h('div', { class: 'field' }, h('label', { class: 'field-label' }, '侧栏'), h('label', { class: 'check' }, projBox, '放进项目'), projHint),
       field('模型（可选）', model, dl),
       field('权限', perm),
@@ -461,7 +485,7 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
       ok.replaceChildren(spinner(), ' 创建中…');
       try {
         result = await api.post('/api/sessions', req);
-        if (!locked) saveTarget(target);   // 记住这次选的运行位置（续接是被历史决定的，不算）
+        if (!locked && !srv.disabled) saveTarget(target);   // 记住这次选的运行位置（续接是被历史决定的、没配置服务器时没得选，都不算）
         savePerm(target, perm.value);      // 按运行位置记住这次的权限选择
         dlg.close();
       } catch (e) {
@@ -476,7 +500,8 @@ export function newSessionDialog(api, { config, preset = {}, modelHints = [] }) 
       inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submit(); } });
     }
     const dlg = modal({ title: preset.heading || (preset.resume ? (target === 'local' ? '续接历史会话（本机）' : '续接历史会话') : '新建会话'), body, actions: [cancel, ok], onClose: () => resolve(result) });
-    (target === 'server' && !jobid.value ? jobid : cwd).focus();
+    // 焦点：要填作业号时在作业号；项目「+」（目录已定）在「创建会话」上，回车即可创建；否则在目录框
+    (target === 'server' && !jobid.value ? jobid : pdv && !pdv.el.hidden ? ok : cwd).focus();
   });
 }
 

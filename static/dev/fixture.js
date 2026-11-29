@@ -41,6 +41,7 @@ import * as TV from '/static/toolview.js';      // 工具调用显示档位
 import * as QT from '/static/quote.js';         // 引用回复
 import * as MT from '/static/mdtable.js';       // 表格复制
 import * as CW from '/static/chatwidth.js';     // 聊天宽度
+import * as SBW from '/static/sidebarwidth.js'; // 侧栏宽度可拖动（第 14o 节）
 import { renderPatch } from '/static/tools.js';
 
 const $ = (id) => document.getElementById(id);
@@ -616,6 +617,10 @@ async function autoTest() {
   await timelineChecks();
   log('== 14m. 审批时附带说明（权限卡片「附说明…」= 终端的 Tab to amend）与停止子代理（托盘「停止」/「全部停止」）：CLI 2.1.332 真机画面');
   await tuiactChecks();
+  log('== 14o. 侧栏宽度可拖动（sidebarwidth.js：手柄与 aria、拖动 / 夹紧 / 双击复原、键盘、保存与「刷新」、窗口变窄、右侧停靠面板、抽屉与远程不启用、内容不横向溢出、浅色 / 深色）');
+  await sidebarWidthChecks();
+  log('== 14n. 项目「+」直接用项目目录（projdir.js）· 没配置服务器时隐藏作业号（serverui.js）· 自动归档的设置 / 提示 /「已归档」（autoarchive.js）');
+  await sbxChecks();
 
   log('== 15. 红线 / 控制台');
   check(calls.every((c) => c.gesture), '所有请求都发生在用户点击中（共 ' + calls.length + ' 个）');
@@ -3291,6 +3296,240 @@ async function tuiactChecks() {
 }
 function refreshTailFx() { refreshTail(s); }
 
+// ---------- 14o. 侧栏宽度可拖动（sidebarwidth.js，SPEC §15.3） ----------
+// 在一个同源 iframe（about:blank，加载同一份 style.css）里放一份真实的界面骨架（取自 index.html 的 #app：侧栏 + 主区域），
+// iframe 的宽度就是它的窗口宽度：1280 = 停靠侧栏、900 = 收窄、700 = 抽屉，媒体查询与正式界面完全一样，不受回放页窗口大小影响。
+// 指针事件是合成的（pointerId 不是活动指针 → 走没有 pointer capture 时的 window 监听）；真实鼠标、pointer capture、拖出窗口、
+// 首帧前的宽度（theme.js）由 headless Chrome 端到端（CDP Input.dispatchMouseEvent）覆盖。偏好用自己的 localStorage 键。
+const FX_SBW_KEY = 'ccr.fx.sbw';
+// 计算样式里的颜色：rgb() / rgba()，或 color-mix 的结果 color(srgb r g b / a)（0–1）
+function colorOf(c) {
+  const m = /^color\(srgb ([\d.e-]+) ([\d.e-]+) ([\d.e-]+)(?: \/ ([\d.e-]+))?\)$/.exec(String(c));
+  return m ? { r: +m[1] * 255, g: +m[2] * 255, b: +m[3] * 255, a: m[4] != null ? +m[4] : 1 } : rgbaOf(c);
+}
+async function sidebarWidthChecks() {
+  const n0 = calls.length;
+  const store = (() => { try { return window.localStorage; } catch (_) { return null; } })();
+  const stored = () => (store ? store.getItem(FX_SBW_KEY) : null);
+  if (store) store.removeItem(FX_SBW_KEY);
+  // ---- 纯函数（node 单测 tests/test_sidebarwidth.py 更细）
+  check(SBW.maxWidth(1280) === 512 && SBW.maxWidth(900) === 360 && SBW.maxWidth(1600) === 560 && SBW.maxWidth(600) === 220
+    && SBW.maxWidth(1280, 560) === 320 && SBW.maxWidth(1280, 900) === 220, '最大宽度：窗口的 40%、上限 560、主区域留 400（扣掉停靠的预览面板）、不小于 220');
+  check(SBW.clampWidth(100, 1280) === 220 && SBW.clampWidth(9999, 1280) === 512 && SBW.clampWidth('abc', 1280) === 288 && SBW.clampWidth(300.6, 1280) === 301
+    && SBW.clampWidth(400, 900) === 360 && SBW.parseStored('300') === 300 && SBW.parseStored('') === null && SBW.parseStored('9999') === 560, '夹紧与保存值解析：220–当前最大、非法值 = 默认 288、取整');
+  const K = (key, x = {}) => ({ key, ...x });
+  check(SBW.keyWidth(K('ArrowRight'), 300, 512) === 310 && SBW.keyWidth(K('ArrowLeft', { shiftKey: true }), 300, 512) === 250 && SBW.keyWidth(K('Home'), 300, 512) === 220
+    && SBW.keyWidth(K('End'), 300, 512) === 512 && SBW.keyWidth(K('ArrowRight'), 510, 512) === 512 && SBW.keyWidth(K('a'), 300, 512) === null
+    && SBW.keyWidth(K('ArrowRight', { metaKey: true }), 300, 512) === null, '键盘：←/→ 10px、Shift 50px、Home / End、到头夹紧、带 ⌘ / Ctrl / Alt 不处理');
+
+  // ---- iframe 里的界面骨架
+  const fr = h('iframe', { title: '侧栏宽度自测', 'aria-hidden': 'true', tabindex: '-1' });
+  Object.assign(fr.style, { position: 'fixed', left: '0', top: '0', width: '1280px', height: '640px', border: '0', opacity: '0', pointerEvents: 'none', zIndex: '-1' });
+  document.body.appendChild(fr);
+  const win = fr.contentWindow, doc = fr.contentDocument;
+  win.addEventListener('error', (e) => { errors++; log('iframe 页面错误：' + e.message, 'bad'); });
+  const th = window.ccrTheme;
+  const prevPref = th.pref();
+  let R = null;
+  try {
+    doc.documentElement.setAttribute('lang', 'zh-CN');
+    doc.documentElement.setAttribute('data-theme', th.resolved());
+    const link = doc.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = location.origin + '/static/style.css';
+    const loaded = new Promise((r) => { link.onload = () => r(true); link.onerror = () => r(false); });
+    doc.head.appendChild(link);
+    const page = new DOMParser().parseFromString(await fetchText('/static/index.html'), 'text/html');
+    doc.body.appendChild(doc.importNode(page.getElementById('app'), true));
+    check(await loaded, 'iframe 载入 style.css 与 index.html 的 #app（侧栏 + 主区域）');
+    const side = doc.getElementById('sidebar');
+    const main = doc.querySelector('.app > .main');
+    doc.getElementById('host-label').textContent = '@server（演示模式）';
+    doc.getElementById('conn-status').querySelector('.conn-text').textContent = '已连接';
+    // 会话列表：项目（长文件夹名）+ 会话行（长标题、长目录名）+ 聊天；结构与 app.js 的 sessionRow 一致
+    const sub = (...xs) => h('div', { class: 'sess-sub' }, ...xs);
+    const row = (title, st, subs, active = false) => h('div', { class: rowClass(st, active), role: 'listitem', tabindex: '0' },
+      h('span', { class: 'dot st-' + st }), h('div', { class: 'sess-main' }, h('div', { class: 'sess-title' }, title), subs),
+      h('button', { class: 'icon-btn row-act row-act-2', type: 'button', title: '移到最下' }, icon('down')), h('button', { class: 'icon-btn row-act', type: 'button', title: '删除会话' }, icon('trash')));
+    const R0 = ['ready', '空闲'], U0 = ['unread', '新回复'];
+    const proj = (k, name, target, rows) => h('div', { class: 'proj' },
+      PJ.projectHeader({ key: 'k:' + k, name, path: '/Users/u/' + name, target, n: rows.length, agg: PJ.aggregate([R0, U0]), collapsed: false, active: false, bodyId: 'fx-sbw-' + k }, { onToggle: () => {}, onAdd: () => {} }),
+      h('div', { class: 'proj-body', id: 'fx-sbw-' + k }, rows));
+    const longDir = 'a-directory-name-without-any-spaces-that-is-very-long';
+    doc.getElementById('session-list').append(
+      PJ.sectionHead('项目', { addTitle: '新建项目', addLabel: '新建项目', onAdd: () => {} }),
+      proj('a', 'a-very-long-project-folder-name-for-truncation-tests', 'local', [
+        row('一个非常非常长的会话标题，用来测试侧栏变窄时的省略号截断是否正常工作', 'unread', sub(h('span', { class: 'st-label st-unread' }, '新回复'), h('span', { class: 'api-tag is-default' }, '默认')), true),
+        row('Refactor the websocket reconnect logic and add exponential backoff with jitter', 'ready', sub(h('span', { class: 'st-label st-ready' }, '空闲')))]),
+      proj('b', 'experiments', 'server', [row('服务器上的实验', 'busy', sub(h('span', { class: 'mono' }, 'job 123456'), h('span', { class: 'st-label st-busy' }, '运行中')))]),
+      PJ.sectionHead('聊天', { count: 1, addTitle: '新建聊天', addLabel: '新建聊天', onAdd: () => {} }),
+      h('div', { class: 'chat-body' }, row('零散聊天：一个没有空格的超长标题ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', 'ready',
+        sub(h('span', { class: 'mono' }, 'job 123456'), h('span', { class: 'mono', title: '/home/u/' + longDir }, longDir), h('span', { class: 'st-label st-ready' }, '空闲')))));
+    doc.getElementById('history-list').append(h('div', { class: 'sess hist', tabindex: '0' }, icon('history', 'hist-ic'),
+      h('div', { class: 'sess-main' }, h('div', { class: 'sess-title' }, '历史会话：' + '很长的标题'.repeat(8)), sub(h('span', { class: 'mono' }, longDir), h('span', null, '3 天前'), h('span', null, '1.2 MB')))));
+    const frame = () => new Promise((r) => win.requestAnimationFrame(() => r()));
+    const resizeTo = async (w) => { fr.style.width = w + 'px'; await frame(); await frame(); };
+    const sideW = () => Math.round(side.getBoundingClientRect().width);
+
+    R = new SBW.SidebarResizer(side, { key: FX_SBW_KEY });
+    const hd = side.querySelector('.sb-resize');
+    await frame();
+    const at = (k) => hd && hd.getAttribute(k);
+    check(!!hd && hd === side.lastElementChild && at('role') === 'separator' && at('aria-orientation') === 'vertical' && hd.tabIndex === 0 && at('aria-controls') === 'sidebar'
+      && at('aria-label') === '调整侧栏宽度' && /双击恢复默认/.test(at('title')), '手柄：侧栏最后一个子元素，role=separator、aria-orientation=vertical、可 Tab 聚焦、aria-controls、说明');
+    check(at('aria-valuemin') === '220' && at('aria-valuemax') === '512' && at('aria-valuenow') === '288' && /288/.test(at('aria-valuetext')), 'aria-valuemin / max / now / valuetext = 220 / 512 / 288');
+    check(sideW() === 288 && doc.documentElement.style.getPropertyValue('--sb-w') === '288px' && Math.round(main.getBoundingClientRect().width) === 1280 - 288 && stored() === null,
+      '没有保存值：默认 288（--sb-w 写在 <html> 上），主区域占满其余');
+    const hr = hd.getBoundingClientRect(), sr = side.getBoundingClientRect();
+    check(Math.round(hr.width) === 8 && Math.abs((hr.left + hr.right) / 2 - sr.right) <= 1 && doc.elementFromPoint(sr.right - 2, 300) === hd && doc.elementFromPoint(sr.right + 2, 300) === hd
+      && win.getComputedStyle(hd).cursor === 'col-resize', '手柄 8px 跨在侧栏右缘，两侧都点得到（不被主区域盖住），光标 col-resize');
+
+    // ---- 拖动
+    const pe = (type, x, extra = {}) => new win.PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerId: 41, pointerType: 'mouse', isPrimary: true,
+      button: type === 'pointermove' ? -1 : 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: 300, ...extra });
+    const dragTo = async (xs, { up = true } = {}) => {
+      const x0 = sideW();
+      const down = pe('pointerdown', x0);
+      hd.dispatchEvent(down);
+      for (const x of xs) hd.dispatchEvent(pe('pointermove', x));
+      await frame();
+      if (up) { hd.dispatchEvent(pe('pointerup', xs.length ? xs[xs.length - 1] : x0)); await frame(); }
+      return down;
+    };
+    const down = await dragTo([300, 350, 400], { up: false });
+    const root = doc.documentElement;
+    check(down.defaultPrevented && root.classList.contains('sb-resizing') && hd.classList.contains('dragging') && win.getComputedStyle(doc.body).userSelect === 'none'
+      && win.getComputedStyle(main).cursor === 'col-resize', '按下：不选中文字（pointerdown 取消默认、整页 user-select:none）、光标全程 col-resize、手柄高亮');
+    check(sideW() === 400 && at('aria-valuenow') === '400' && stored() === null, '拖动中实时改宽度（400），松开前不写 localStorage');
+    const hover = [...doc.styleSheets].flatMap((ss) => { try { return [...ss.cssRules]; } catch (_) { return []; } })
+      .flatMap((r) => (r.cssRules ? [...r.cssRules] : [r])).find((r) => r.selectorText && r.selectorText.includes('.sb-resize:hover'));
+    check(!!hover && hover.selectorText.includes('.sb-resize.dragging') && win.getComputedStyle(hd).backgroundColor !== 'rgba(0, 0, 0, 0)', '悬停与拖动中是同一种高亮（同一条规则）');
+    hd.dispatchEvent(pe('pointerup', 400)); await frame();
+    check(!root.classList.contains('sb-resizing') && !hd.classList.contains('dragging') && stored() === '400', '松开：结束拖动、保存 ccr.sbw（' + stored() + '）');
+    await dragTo([800, 2000]);
+    check(sideW() === 512 && stored() === '512', '拖过头：夹紧到窗口的 40%（512）');
+    await dragTo([100, -500]);
+    check(sideW() === 220 && stored() === '220', '拖到最左：夹紧到最小 220');
+    await dragTo([]);
+    check(sideW() === 220 && stored() === '220', '按下松开不移动（双击的前两下）：不改保存值');
+    hd.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true, cancelable: true, detail: 2 })); await frame();
+    check(sideW() === 288 && stored() === null && at('aria-valuenow') === '288', '双击：恢复默认 288、删掉保存值');
+    await dragTo([350], { up: false });
+    hd.dispatchEvent(pe('pointermove', 420, { buttons: 0 })); await frame();
+    check(!root.classList.contains('sb-resizing') && stored() === '350', '松开时没收到 pointerup（之后的移动 buttons=0）：结束拖动并保存已拖到的宽度');
+
+    // ---- 键盘
+    const key = (k, x = {}) => { const e = new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...x }); hd.dispatchEvent(e); return e; };
+    hd.focus();
+    check(doc.activeElement === hd, '手柄可以获得焦点');
+    const kr = key('ArrowRight');
+    check(kr.defaultPrevented && sideW() === 360 && stored() === '360', '→ +10px（360）并保存');
+    key('ArrowRight', { shiftKey: true });
+    check(sideW() === 410, 'Shift+→ +50px（410）');
+    key('ArrowLeft');
+    check(sideW() === 400, '← −10px（400）');
+    key('ArrowLeft', { shiftKey: true });
+    check(sideW() === 350, 'Shift+← −50px（350）');
+    key('Home');
+    check(sideW() === 220 && stored() === '220', 'Home：最小 220');
+    key('End');
+    check(sideW() === 512 && stored() === '512' && at('aria-valuenow') === '512', 'End：当前最大 512');
+    const ka = key('a'), kt = key('Tab'), km = key('ArrowLeft', { metaKey: true });
+    check(!ka.defaultPrevented && !kt.defaultPrevented && !km.defaultPrevented && sideW() === 512, '其它键（字母、Tab、⌘←）不拦截');
+    hd.blur();
+
+    // ---- 侧栏内容随宽度自适应：220 与 512 都没有横向溢出、标题 / 路径省略号截断、顶部一行不换行
+    const pane = doc.getElementById('history-pane'), list = doc.getElementById('session-list');
+    const noOverflow = () => {
+      const r = side.getBoundingClientRect();
+      const out = [...side.querySelectorAll('*')].filter((el) => el !== hd && !hd.contains(el) && el.getClientRects().length && el.getBoundingClientRect().right > r.right - 1 + 0.5);
+      // .brand 不算：主题按钮本来就用 -6px 外边距伸进 .side-top 的内边距里（overflow 可见，不会滚动）
+      const scr = [side.querySelector('.side-top'), side.querySelector('.job-field .row'), side.querySelector('.tabs'), list, pane]
+        .filter((el) => el && !el.hidden).filter((el) => el.scrollWidth > el.clientWidth + 1);
+      return out.map((el) => el.className || el.tagName).concat(scr.map((el) => 'scroll:' + (el.id || el.className)));
+    };
+    const ellip = (el) => el && el.scrollWidth > el.clientWidth && win.getComputedStyle(el).textOverflow === 'ellipsis';
+    for (const w of [220, 512]) {
+      key(w === 220 ? 'Home' : 'End'); await frame();
+      const bad1 = noOverflow();
+      list.hidden = true; pane.hidden = false; await frame();
+      const bad2 = noOverflow();
+      const histTitle = pane.querySelector('.sess-title');
+      const histOk = ellip(histTitle);
+      list.hidden = false; pane.hidden = true; await frame();
+      check(sideW() === w && !bad1.length && !bad2.length && histOk, w + 'px：会话 / 历史会话两个标签页都没有横向溢出、历史标题省略号截断' + (bad1.length || bad2.length ? '（' + bad1.concat(bad2).slice(0, 6).join(', ') + '）' : ''));
+      const btns = [...side.querySelectorAll('.brand > button')].map((b) => Math.round(b.getBoundingClientRect().top));
+      const nm = side.querySelector('.brand-name');
+      check(btns.length === 3 && btns.every((t) => t === btns[0]) && Math.abs(nm.getBoundingClientRect().top - btns[0]) < 8 && nm.getBoundingClientRect().right <= side.querySelector('.settings-btn').getBoundingClientRect().left + 0.5
+        && (w === 220 ? ellip(nm) : !ellip(nm)), w + 'px：顶部「CC Remote Chat + 三个按钮」保持一行' + (w === 220 ? '（名字省略号截断）' : '（名字完整）'));
+      const titles = [...list.querySelectorAll('.sess-title')];
+      const dir = [...list.querySelectorAll('.sess-sub .mono')].find((x) => x.textContent === longDir);
+      const lh = parseFloat(win.getComputedStyle(dir).lineHeight) || 16;
+      check(titles.filter(ellip).length >= (w === 220 ? 3 : 2) && ellip(list.querySelector('.proj-name')) === (w === 220) && dir.getBoundingClientRect().height < lh * 1.6 && (w !== 220 || ellip(dir)),
+        w + 'px：长标题、' + (w === 220 ? '长文件夹名、' : '') + '长目录名都单行省略号截断（目录名不再折成多行）');
+    }
+
+    // ---- 窗口变窄 / 变宽：按窗口收回，偏好不变
+    await resizeTo(900);
+    check(sideW() === 360 && stored() === '512' && at('aria-valuemax') === '360', '窗口变窄到 900：收回到 360（40%），偏好仍是 512');
+    await resizeTo(1280);
+    check(sideW() === 512, '窗口变回 1280：恢复到偏好 512');
+    // ---- 右侧停靠面板（预览面板）：reserve + watch，面板显示 / 隐藏 / 变宽时自动收回
+    const fxPv = h('aside', { class: 'fx-pv' });
+    Object.assign(fxPv.style, { flex: 'none', width: '560px', background: 'var(--bg)' });
+    R.reserve = () => SBW.dockedWidth(fxPv);
+    doc.getElementById('app').appendChild(fxPv);
+    R.watch(fxPv);
+    await frame(); await frame();
+    check(sideW() === 320 && Math.round(main.getBoundingClientRect().width) === 400 && stored() === '512', '右侧停靠面板（560）出现：侧栏让到 320、主区域留 400，偏好不变');
+    fxPv.style.width = '700px'; await frame(); await frame();
+    check(sideW() === 220, '面板变宽到 700：侧栏收到最小 220');
+    fxPv.style.position = 'fixed'; await frame(); await frame();
+    check(SBW.dockedWidth(fxPv) === 0 && sideW() === 512, '面板变成覆盖层（position:fixed）：不占位，侧栏恢复 512');
+    fxPv.style.position = ''; fxPv.hidden = true; await frame(); await frame();
+    check(SBW.dockedWidth(fxPv) === 0 && sideW() === 512, '面板隐藏：侧栏 = 偏好 512');
+    fxPv.remove();
+    R.reserve = () => 0;
+
+    // ---- 抽屉（≤ 820px）与手机远程：没有手柄、不应用保存的宽度
+    await resizeTo(700);
+    check(win.getComputedStyle(hd).display === 'none' && sideW() === 288 && win.getComputedStyle(side).position === 'fixed', '≤ 820px 抽屉：手柄隐藏，侧栏宽度照旧 288（不应用保存的 512）');
+    await resizeTo(1280);
+    root.classList.add('remote'); await frame();
+    check(win.getComputedStyle(hd).display === 'none', '手机远程访问（<html>.remote）：即使宽屏也不显示手柄（app.js 本来就不创建）');
+    root.classList.remove('remote');
+
+    // ---- 「刷新」：拆掉再按同一个键新建 → 宽度保留
+    key('Home'); for (let i = 0; i < 8; i++) key('ArrowRight');   // 300
+    R.destroy(); R = null;
+    check(!side.querySelector('.sb-resize') && stored() === '300', 'destroy：手柄移除，保存值 300 还在');
+    root.style.removeProperty('--sb-w'); await frame();
+    check(sideW() === 288, '（模拟刷新：清掉 --sb-w 后回到默认 288）');
+    R = new SBW.SidebarResizer(side, { key: FX_SBW_KEY }); await frame();
+    check(sideW() === 300 && side.querySelector('.sb-resize').getAttribute('aria-valuenow') === '300', '重新创建（刷新 / 重开 app）：宽度恢复为保存的 300');
+
+    // ---- 浅色 / 深色：手柄高亮看得见
+    const hd2 = side.querySelector('.sb-resize');
+    for (const theme of ['light', 'dark']) {
+      root.setAttribute('data-theme', theme); hd2.classList.add('dragging'); await frame();
+      const tag = theme === 'light' ? '浅色' : '深色';
+      const sideBg = colorOf(win.getComputedStyle(side).backgroundColor);
+      const band = over(colorOf(win.getComputedStyle(hd2).backgroundColor), sideBg);
+      const k = contrast(band, sideBg);
+      const tint = (c) => c.b - (c.r + c.g) / 2;   // 偏强调色（蓝）的程度
+      check(k >= 1.25 && tint(band) > tint(sideBg) + 10, tag + '：拖动 / 悬停时手柄是一条看得见的强调色线（对侧栏底色 ' + k.toFixed(2) + ':1）');
+      hd2.classList.remove('dragging');
+    }
+    root.setAttribute('data-theme', th.resolved());
+    check(calls.length === n0, '侧栏宽度：不发任何请求');
+  } finally {
+    if (R) R.destroy();
+    fr.remove();
+    if (store) store.removeItem(FX_SBW_KEY);
+    th.set(prevPref, { persist: false });
+  }
+}
+
 // ---------- 第 14s 节：系统通知与防休眠（sysnotify.js / keepawake.js） ----------
 // 系统通知只在原生窗口里有 handler：这里 stub 掉 window.webkit.messageHandlers.ccrNotify（记录消息、按场景回复），
 // 浏览器里没有 handler 时设置里显示为不可用。防休眠的开关是 config 的 keep_awake，状态是 GET /api/keepawake。
@@ -4446,4 +4685,201 @@ async function srvFileChecks() {
     initViz({ api: vizApi, getConfig: () => ({}), toast: (t) => log('（toast）' + t), panel: vizPanel });
   }
   check(calls.length === nCalls, '服务器文件预览没有发出任何按键 / 操作请求');
+}
+
+// ---------- 14n. 项目「+」直接用项目目录 · 没配置服务器时隐藏作业号 · 自动归档（projdir.js / serverui.js / autoarchive.js） ----------
+// 新建会话对话框用的是 app.js 同一个 newSessionDialog（api 是桩：只记录请求，不连后端）；设置弹窗同上；侧栏的显示 / 隐藏用一个
+// 独立的 HTML 文档（不动回放页自己的 DOM）。所有写请求都只在模拟的点击里发生。
+async function sbxChecks() {
+  const ND = await import('/static/dialogs.js');
+  const SU = await import('/static/serverui.js');
+  const PD = await import('/static/projdir.js');
+  const AA = await import('/static/autoarchive.js');
+  const RD = await import('/static/render.js');
+  const th = window.ccrTheme;
+  const n0 = calls.length;
+  // 新建会话对话框创建成功时会记住运行位置 / 权限（localStorage）：本节结束后放回原样，不影响正式界面
+  const LS_KEYS = ['ccr.target', 'ccr.perm.local', 'ccr.perm.server', AA.SEEN_KEY];
+  const lsSaved = LS_KEYS.map((k) => [k, localStorage.getItem(k)]);
+  const posts = [];
+  const fakeApi = {
+    get: async (path) => (path === '/api/notify' ? { sounds: [], available: false } : path === '/api/keepawake' ? { available: true, active: false, working: 0 } : {}),
+    post: async (path, body) => {
+      record('sbx ' + path, body);
+      posts.push({ path, body });
+      if (path === '/api/sessions') return { sid: 'sfx14n0000001', jobid: body.jobid, cwd: body.cwd, in_project: !!body.project };
+      if (path === '/api/config') { cfgS = { ...cfgS, ...body }; return { ...cfgS }; }
+      return {};
+    },
+  };
+  let cfgS = { host: 'gpu-cluster', jobid: '123456', auto_archive_days: 30, keep_awake: true };
+  const dlgOf = () => topDialog();
+  const btn = (d, text) => [...d.querySelectorAll('.modal-actions button')].find((b) => b.textContent.includes(text));
+  const segs = (d) => [...d.querySelectorAll('.target-item')];
+  const closeDlg = async (d, p) => { await click(btn(d, '取消'), '新建会话 · 取消'); await p; };
+
+  // ---- C：项目「+」的目录直接是项目目录
+  check(PD.fixedDirShown({ fixed: true, target: 'local', projTarget: 'local', cwd: ' /Users/u/a ', projPath: '/Users/u/a' })
+    && !PD.fixedDirShown({ fixed: false, target: 'local', projTarget: 'local', cwd: '/Users/u/a', projPath: '/Users/u/a' })
+    && !PD.fixedDirShown({ fixed: true, target: 'server', projTarget: 'local', cwd: '/Users/u/a', projPath: '/Users/u/a' })
+    && !PD.fixedDirShown({ fixed: true, target: 'local', projTarget: 'local', cwd: '/Users/u/b', projPath: '/Users/u/a' }),
+  'fixedDirShown：只有「固定、还是项目的运行位置、目录没改」时才显示只读的项目目录');
+  const LP = '/Users/u/work/proj-b';
+  let p = ND.newSessionDialog(fakeApi, { config: cfgS, preset: { target: 'local', cwd: LP, jobid: 'local', project: true, project_name: 'proj-b', heading: '在项目「proj-b」中新建会话', fixed_dir: true } });
+  await raf(); await sleep(30);
+  let d = dlgOf();
+  const pd = d.querySelector('.proj-dir');
+  const cwdI = d.querySelector('input[name=cwd]');
+  check(pd && !pd.hidden && pd.querySelector('.pd-name').textContent === '项目：proj-b' && pd.querySelector('.pd-path').textContent === '（' + LP + '）'
+    && cwdI.value === LP && cwdI.closest('.row').hidden && cwdI.closest('.field').querySelector('.linklike:not(.pd-change)').hidden,
+  '本机项目「+」：目录显示成只读的「项目：proj-b（完整路径）」，路径框 / 选择文件夹 / 应用内浏览都收起');
+  check(document.activeElement === btn(d, '创建会话'), '焦点落在「创建会话」上（回车即可创建）');
+  check(segs(d)[1].classList.contains('on') && d.querySelector('input[name=project]').checked && d.querySelector('input[name=jobid]').closest('.field').hidden,
+    '运行位置 = 本机、勾上「放进项目」');
+  await click(d.querySelector('.pd-change'), '更改…');
+  check(pd.hidden && !cwdI.closest('.row').hidden && document.activeElement === cwdI && cwdI.value === LP, '「更改…」→ 回到普通的目录输入（值仍是项目目录，焦点在路径框）');
+  await closeDlg(d, p);
+  p = ND.newSessionDialog(fakeApi, { config: cfgS, preset: { target: 'local', cwd: LP, jobid: 'local', project: true, project_name: 'proj-b', fixed_dir: true } });
+  await raf(); await sleep(30);
+  d = dlgOf();
+  await click(segs(d)[0], '切到服务器');
+  check(d.querySelector('.proj-dir').hidden && d.querySelector('input[name=cwd]').value === '~', '切到另一个运行位置：那台机器上没有这个项目 → 普通目录输入、用那边的默认目录');
+  await click(segs(d)[1], '切回本机');
+  check(!d.querySelector('.proj-dir').hidden && document.activeElement === btn(d, '创建会话'), '切回项目所在的本机：又显示项目目录，焦点回到「创建会话」');
+  await click(btn(d, '创建会话'), '创建会话');
+  const meta = await p;
+  const cr = posts.filter((x) => x.path === '/api/sessions').pop();
+  check(meta && meta.sid === 'sfx14n0000001' && cr && cr.body.jobid === 'local' && cr.body.cwd === LP && cr.body.project === true,
+    '创建：jobid=local、cwd=项目目录、project=true（' + JSON.stringify(cr && cr.body) + '）');
+  const SP = '/home/u/exp';
+  p = ND.newSessionDialog(fakeApi, { config: cfgS, preset: { target: 'server', cwd: SP, jobid: '276403', project: true, project_name: 'exp', fixed_dir: true } });
+  await raf(); await sleep(30);
+  d = dlgOf();
+  check(segs(d)[0].classList.contains('on') && d.querySelector('input[name=jobid]').value === '276403' && !d.querySelector('.proj-dir').hidden
+    && d.querySelector('.pd-path').textContent === '（' + SP + '）' && document.activeElement === btn(d, '创建会话'), '服务器项目「+」：作业号预填、目录 = 项目目录、焦点在「创建会话」');
+  await closeDlg(d, p);
+  p = ND.newSessionDialog(fakeApi, { config: { ...cfgS, jobid: '' }, preset: { target: 'server', cwd: SP, jobid: '', project: true, project_name: 'exp', fixed_dir: true } });
+  await raf(); await sleep(30);
+  d = dlgOf();
+  check(document.activeElement === d.querySelector('input[name=jobid]') && !d.querySelector('.proj-dir').hidden, '服务器项目、还不知道作业号：焦点在作业号（目录照样是项目目录）');
+  await closeDlg(d, p);
+  p = ND.newSessionDialog(fakeApi, { config: cfgS, preset: { project: true, heading: '新建项目' } });
+  await raf(); await sleep(30);
+  d = dlgOf();
+  check(!d.querySelector('.proj-dir') && !d.querySelector('input[name=cwd]').closest('.row').hidden && document.activeElement !== btn(d, '创建会话'),
+    '「新建项目」/「新建聊天」入口不变：普通的目录输入');
+  // 浅色 / 深色：项目目录卡片的对比度
+  const prevPref = th.pref();
+  const dlgBg = () => rgbaOf(getComputedStyle(d).backgroundColor);
+  await closeDlg(d, p);
+  p = ND.newSessionDialog(fakeApi, { config: cfgS, preset: { target: 'local', cwd: LP, jobid: 'local', project: true, project_name: 'proj-b', fixed_dir: true } });
+  await raf(); await sleep(30);
+  d = dlgOf();
+  const ratios = [];
+  for (const theme of ['light', 'dark']) {
+    th.set(theme, { persist: false }); await raf();
+    const card = d.querySelector('.proj-dir');
+    const bg = over(rgbaOf(getComputedStyle(card).backgroundColor), dlgBg());
+    for (const [nm, el] of [['名称', card.querySelector('.pd-name')], ['路径', card.querySelector('.pd-path')], ['更改…', card.querySelector('.pd-change')]]) {
+      ratios.push([theme, nm, contrast(rgbaOf(getComputedStyle(el).color), bg)]);
+    }
+  }
+  th.set(prevPref, { persist: false }); await raf();
+  const worst = ratios.reduce((a, b) => (b[2] < a[2] ? b : a));
+  check(ratios.every((r) => r[2] >= 4.5), '浅色 / 深色：项目目录卡片的名称、路径、「更改…」对比度 ≥ 4.5（最低 ' + worst[2].toFixed(2) + ' ' + worst[0] + ' ' + worst[1] + '）');
+  await closeDlg(d, p);
+
+  // ---- B：没配置服务器
+  check(!SU.hasServer({ host: '' }) && !SU.hasServer({ host: '  ' }) && !SU.hasServer(null) && !SU.hasServer({}) && SU.hasServer({ host: 'my-cluster' }),
+    'hasServer：只看运行时 config.host 是否非空（私有版默认有 host → 界面与以前相同）');
+  const st0 = SU.serverTarget({ host: '' }, {}), st1 = SU.serverTarget({ host: '' }, { target: 'server' }), st2 = SU.serverTarget({ host: 'x' }, {});
+  check(st0.disabled && st0.hint === SU.NO_SERVER_HINT && !st1.disabled && st1.forced && /无法在服务器上启动/.test(st1.hint) && !st2.disabled && !st2.hint,
+    'serverTarget：没配置时「服务器」禁用并提示；入口明确是服务器（服务器项目「+」/ 服务器历史续接）时仍可选、给提示');
+  check(SU.historyTargetFor({ host: '' }, 'server') === 'local' && SU.historyTargetFor({ host: 'x' }, 'server') === 'server' && SU.historyTargetFor({ host: 'x' }, 'local') === 'local',
+    '历史的运行位置：没配置服务器只看本机；配置了按记住的选择');
+  const doc = document.implementation.createHTMLDocument('sbx');
+  doc.body.innerHTML = '<div class="job-field">当前作业 jobid</div><div id="history-target"></div><div id="empty-state"><div class="empty-sub">在左侧设置当前作业 jobid，然后新建会话</div></div>';
+  const on0 = SU.applyServerUI({ host: '' }, doc);
+  check(!on0 && doc.querySelector('.job-field').hidden && doc.getElementById('history-target').hidden && doc.documentElement.classList.contains('no-server')
+    && doc.querySelector('.empty-sub').textContent === SU.EMPTY_TEXT_LOCAL && !/jobid/.test(doc.querySelector('.empty-sub').textContent),
+  '没配置服务器：作业号面板、历史的「服务器 / 本机」切换隐藏，空白页说明不提作业号');
+  const on1 = SU.applyServerUI({ host: 'my-cluster' }, doc);
+  check(on1 && !doc.querySelector('.job-field').hidden && !doc.getElementById('history-target').hidden && !doc.documentElement.classList.contains('no-server')
+    && doc.querySelector('.empty-sub').textContent === '在左侧设置当前作业 jobid，然后新建会话', '填上 SSH 主机：立即恢复（原来的说明文字原样放回）');
+  p = ND.newSessionDialog(fakeApi, { config: { ...cfgS, host: '' }, preset: { heading: '新建聊天' } });
+  await raf(); await sleep(30);
+  d = dlgOf();
+  check(segs(d)[0].disabled && segs(d)[0].title === SU.NO_SERVER_HINT && segs(d)[0].textContent.includes('未配置') && segs(d)[1].classList.contains('on')
+    && d.querySelector('input[name=jobid]').closest('.field').hidden && d.querySelector('.target-seg').nextElementSibling.textContent.includes(SU.NO_SERVER_HINT),
+  '新建聊天（没配置服务器）：「服务器」禁用（未配置 + 提示），默认本机，没有作业号一栏');
+  await click(segs(d)[0], '点被禁用的「服务器」');
+  check(segs(d)[1].classList.contains('on'), '点了也不会切过去');
+  await closeDlg(d, p);
+  p = ND.newSessionDialog(fakeApi, { config: { ...cfgS, host: '' }, preset: { target: 'server', cwd: SP, jobid: '276403', project: true, project_name: 'exp', fixed_dir: true } });
+  await raf(); await sleep(30);
+  d = dlgOf();
+  const hint = d.querySelector('.target-seg').nextElementSibling;
+  check(!segs(d)[0].disabled && segs(d)[0].classList.contains('on') && /无法在服务器上启动/.test(hint.textContent) && hint.classList.contains('warn'),
+    '已有的服务器项目（host 清空后）点「+」：仍选中服务器，给出警告（不静默改成本机）');
+  await closeDlg(d, p);
+
+  // ---- A：自动归档（设置、提示、「已归档」标签、removed 事件带 data）
+  check(AA.validDays(7) && AA.validDays('365') && !AA.validDays(6) && !AA.validDays(366) && !AA.validDays('7.5') && !AA.validDays(''), 'validDays：7–365 的整数');
+  check(AA.noticeText(3, 30) === '已自动归档 3 个 30 天没有活动的会话，可在「历史会话」里续接', '提示文字');
+  const store = new Map();
+  const mem = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) };
+  const toasts = [];
+  const nt = new AA.ArchiveNotice({ toast: (t) => toasts.push(t), storage: mem, now: () => 1795940000 });
+  for (let i = 0; i < 3; i++) nt.onRemoved({ type: 'removed', archived: { batch: 111, days: 30 } });
+  nt.onRemoved({ type: 'removed' });   // 用户自己删除的：不算
+  check(toasts.length === 0, '同一批的 removed 先攒着（1.5 秒内合成一条）');
+  nt.flush();
+  check(toasts.length === 1 && toasts[0].startsWith('已自动归档 3 个') && store.get(AA.SEEN_KEY) === '111', '一批只提示一次：「已自动归档 3 个 …」');
+  nt.onBootstrap({ days: 30, last: { id: 111, at: 1795939990, count: 3, days: 30 } });
+  check(toasts.length === 1, '之后的 bootstrap 里还是这一批：不再提示');
+  nt.onBootstrap({ days: 30, last: { id: 222, at: 1795939990, count: 2, days: 45 } });
+  nt.onBootstrap({ days: 30, last: { id: 333, at: 1795940000 - 4 * 86400, count: 5, days: 30 } });
+  check(toasts.length === 2 && toasts[1].includes('2 个 45 天'), '窗口没开着时归档的：打开时提示一次；太久以前（> 3 天）的不提示');
+  const tag = AA.archivedTag({ archived: true, archived_at: 1795940000 });
+  check(tag && tag.className === 'arch-tag' && tag.textContent === '已归档' && AA.archivedTag({}) === null, '历史列表：已归档的条目带「已归档」小标签');
+  let got = null;
+  const st = RD.createState({ actions: {}, onRemoved: (sid, data) => { got = { sid, data }; } });
+  RD.ensureSession(st, 'sfx14nrm00001', { sid: 'sfx14nrm00001', title: 't', state: 'idle' });
+  RD.applyEnvelope(st, { gseq: 1, sid: 'sfx14nrm00001', ts: 1, kind: 'app', data: { type: 'removed', archived: { batch: 9, days: 30 } } });
+  RD.applyEnvelope(st, { gseq: 2, sid: 'sfx14nrm00001', ts: 2, kind: 'app', data: { type: 'meta', meta: { sid: 'sfx14nrm00001', state: 'exited' } } });
+  check(got && got.sid === 'sfx14nrm00001' && got.data.archived.batch === 9 && !st.sessions.has('sfx14nrm00001'), 'app/removed 把 data（archived）交给界面；之后迟到的 meta 不会让它复活');
+  // 设置弹窗里的「自动归档」
+  const sp = settingsDialog(fakeApi, { config: { ...cfgS } });
+  await raf(); await sleep(40);
+  const sd = topDialog();
+  const order = [...sd.querySelectorAll('.form-grid > .field > .field-label')].map((e) => e.textContent);
+  check(order.indexOf('自动归档') > order.indexOf('防休眠') && order.indexOf('默认 base_url（API key）') > order.indexOf('自动归档'), '设置弹窗：「自动归档」在「防休眠」之后、「默认 base_url」之前');
+  const box = sd.querySelector('input[name=auto_archive]'), days = sd.querySelector('input[name=auto_archive_days]');
+  check(box.checked && days.value === '30' && !days.disabled && /cleanupPeriodDays/.test(sd.querySelector('.aa-field').textContent)
+    && /不发送任何按键/.test(sd.querySelector('.aa-field').textContent), '默认开启、30 天；说明里写明不发按键、Claude Code 自己的 cleanupPeriodDays');
+  const nP = posts.length;
+  await click(box, '关闭自动归档'); await sleep(30);
+  check(posts.length === nP + 1 && posts[nP].body.auto_archive_days === 0 && days.disabled, '关掉 → POST auto_archive_days=0，天数输入框禁用');
+  await click(box, '打开自动归档'); await sleep(30);
+  check(posts.length === nP + 2 && posts[nP + 1].body.auto_archive_days === 30 && !days.disabled, '再打开 → 恢复原来的天数（30）');
+  days.value = '3';
+  gesture++; try { days.dispatchEvent(new Event('change')); await sleep(30); } finally { gesture--; }
+  check(posts.length === nP + 2 && /7–365/.test(sd.querySelector('.aa-err').textContent), '天数不合法（3）：提示、不保存');
+  days.value = '60';
+  gesture++; try { days.dispatchEvent(new Event('change')); await sleep(30); } finally { gesture--; }
+  check(posts.length === nP + 3 && posts[nP + 2].body.auto_archive_days === 60 && sd.querySelector('.aa-err').textContent === '', '改成 60 天 → 保存');
+  const tagHost = h('div', { class: 'sess-sub' }, tag);
+  sd.querySelector('.aa-field').appendChild(tagHost);
+  const tr = [];
+  for (const theme of ['light', 'dark']) {
+    th.set(theme, { persist: false }); await raf();
+    const bg = over(rgbaOf(getComputedStyle(tag).backgroundColor), rgbaOf(getComputedStyle(sd).backgroundColor));
+    tr.push([theme, contrast(rgbaOf(getComputedStyle(tag).color), bg)]);
+  }
+  th.set(prevPref, { persist: false }); await raf();
+  tagHost.remove();
+  check(tr.every((r) => r[1] >= 4.5), '浅色 / 深色：「已归档」标签对比度 ≥ 4.5（' + tr.map((r) => r[0] + ' ' + r[1].toFixed(2)).join('、') + '）');
+  await click(btn(sd, '完成'), '设置 · 完成'); await sp;
+  check(calls.slice(n0).every((c) => c.gesture), '本节的写请求全部发生在模拟的点击里（' + (calls.length - n0) + ' 个）');
+  for (const [k, v] of lsSaved) { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); }
 }

@@ -20,7 +20,7 @@ import { modeName, cycleOf } from './modes.js';
 import { ComposerControls } from './composerbar.js';   // 输入框底栏：模型/effort 胶囊、权限模式、Shift+Tab
 import { AutoSize } from './autosize.js';  // 输入框自适应高度（镜像测量，不临时缩小输入框，打字不抖）
 import { PromptNav, promptsFromItems, mergePending, addPending, historyDir, recallInto } from './prompthist.js';   // 输入框 ↑/↓ 历史
-import { sessionStatus, rowClass, isUnread, docTitle, unreadCount } from './sessrow.js';   // 侧栏行状态（新回复 / 待处理）
+import { sessionStatus, rowClass, isUnread, docTitle, badgeCount } from './sessrow.js';   // 侧栏行状态（新回复 / 待处理）
 import { buildLayout, compareSessions, flatten, locate, projectOf, projectKey, projectName, normPath, inProject, targetOf, CHAT_KEY,
   moveSession as layoutMoveSession, moveSessionEdge, moveSessionStep, moveProject, moveProjectEdge, moveProjectStep,
   aggregate, projectHeader, sectionHead, CollapseStore, HomeBook } from './projects.js';   // 侧栏：项目（按运行位置 + cwd 归组）与聊天
@@ -617,18 +617,22 @@ function jobEnded(m) { return m.link === 'ended' && !isLocalMeta(m); }
 /** 中文提示里的运行位置：本机 / 计算节点 */
 function placeOf(m) { return isLocalMeta(m) ? '本机' : '计算节点'; }
 
-/** 状态（优先级见 sessrow.js）：死状态 > 待处理（对话框）> 运行中 > 新回复（完成但未看）> 空闲 */
-function statusOf(s) {
+/** sessionStatus / badgeCount 的输入 */
+function statusInput(s) {
   const m = s.meta;
-  return sessionStatus({ meta: m, dialog: currentDialog(s), busy: isBusy(s), subRunning: runningSubagents(s),
-    jobEnded: jobEnded(m), localSeen: s.localSeen });
+  return { meta: m, dialog: currentDialog(s), busy: isBusy(s), subRunning: runningSubagents(s),
+    jobEnded: jobEnded(m), localSeen: s.localSeen };
 }
+
+/** 状态（优先级见 sessrow.js）：死状态 > 待处理（对话框）> 运行中 > 新回复（完成但未看）> 空闲 */
+function statusOf(s) { return sessionStatus(statusInput(s)); }
 
 // ====================== 新回复（完成但未看） ======================
 
-/** 窗口标题 "(n) CC Remote Chat"：n = 侧栏显示「新回复」的会话数（原生壳解析前缀设置程序坞角标） */
+/** 窗口标题 "(n) CC Remote Chat"：n = 侧栏显示「新回复」或「待处理 / 待信任目录」的会话数（/model、/effort 面板不算；
+ * 见 sessrow.js badgeCount）。原生壳解析前缀设置程序坞角标 */
 function updateDocTitle() {
-  const t = docTitle(unreadCount(sortedSessions().map(statusOf)));
+  const t = docTitle(badgeCount(sortedSessions().map(statusInput)));
   if (document.title !== t) document.title = t;
 }
 
@@ -759,6 +763,7 @@ async function refreshScreen(s) {
 
 function onScreen(s) {
   if (s.hold) return;
+  updateDocTitle();   // 待处理也算进标题 / 角标（侧栏状态看屏幕帧里的对话框）；不放进 rAF：窗口在后台时 rAF 不执行
   const d = currentDialog(s);
   if (!d || d.kind !== 'model') s.modelSuppress = false;
   if (!isActive(s)) { scheduleUI(); return; }

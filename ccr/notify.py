@@ -14,9 +14,18 @@
   中间没有 idle，压制会吞掉新一轮的完成提示。）
 - 需要操作：从非 waiting 进入 waiting / trust（对话框种类不是 /model、/effort 面板）；同一个对话框（指纹相同、
   期间用户没有操作过）已经提醒过就不再响。"已提醒"只在真正播放（或因设置关闭而跳过）时记录，候选阶段不记。
+  claude 的 session status 与屏幕不同步（真机 CLI 2.1.332）：出现对话框时 status=waiting 先到（waiting、指纹 None），
+  约 10ms 后屏幕才画出对话框；回答 / 取消后对话框先没了，status 约 1s 后才改回来。所以停在 waiting 里：
+  对话框 → None = 刚才那个的尾巴（不响）；None → 对话框 = 进入这个对话框（刚为 None 响过就算同一个）；
+  对话框 → 另一个 = 用户操作过且种类 / 标题 / 问题 / 预览不同才算（附说明、打字只改选项文字，不算）。
+  为 None 提醒过的只在这一次 waiting 里有效（None 没有指纹可比）。
 - 去抖：完成 = CONFIRM_DELAY 秒内状态一次都没变才播放（马上又忙起来不响）；需要操作 = CONFIRM_DELAY 秒后**此刻**
-  仍在同一个对话框（指纹相同）就播放，中间短暂闪成 busy 再回来不影响（真机实测会闪）；全局 GLOBAL_GAP 秒内最多
-  响一次；reset()（启动 / 重启 / 重新附着时）之后的首次状态同步、以及 QUIET_AFTER_RESET 秒内的状态都只当基线、不响。
+  仍在同一个对话框（种类 / 标题 / 问题 / 预览相同）就播放，中间短暂闪成 busy 再回来不影响（真机实测会闪）；全局
+  GLOBAL_GAP 秒内最多响一次（"需要操作"碰上间隔不丢，间隔过后仍在同一个对话框就补响）；reset()（启动 / 重启 /
+  重新附着时）之后的首次状态同步（状态没变也补交一次，见 needs_baseline）、以及 QUIET_AFTER_RESET 秒内的状态都只当
+  基线、不响。
+- 日志（app.log）：真正播放 / dry_run、"需要操作"被跳过（原因：muted / duplicate / disabled / global_gap…）记 INFO，
+  只含 sid、事件、声音名、原因，不含对话框内容；state_changed 与"完成"的跳过、每次观察的细节只记 DEBUG（--verbose）。
 - 回调（add_listener）：完成确认后（不论最终响不响）在锁外回调 fn(sid, "done")，SessionManager 据此记 done_at
   （侧栏"新回复"），保证"响一声"与"变红"出自同一个判定。"需要操作"只回调用 kinds 明确订阅了 "attention" 的监听者
   （SessionManager 据此记 attn_at，原生窗口的系统通知用，SPEC §12.1）：确认时仍停在同一个对话框、不是重复提醒即回调，
@@ -32,6 +41,7 @@ import stat
 import subprocess
 import threading
 import time
+import zlib
 from typing import Callable, Dict, Optional
 
 log = logging.getLogger("ccr.notify")
@@ -148,6 +158,21 @@ def local_stop_hook_has_afplay(path: Optional[str] = None) -> bool:
 
 
 # ============================================================================ 状态机
+def _sig_tag(sig) -> str:
+    """对话框指纹的短标记（crc32）：只用于 DEBUG 日志里对比"是不是同一个对话框"，不含对话框内容。"""
+    if sig is None:
+        return "-"
+    return "%08x" % (zlib.crc32(repr(sig).encode("utf-8", "replace")) & 0xffffffff)
+
+
+def _same_dialog(a, b) -> bool:
+    """是不是同一个对话框：只比种类、标题、问题、预览（SessionManager 的指纹是 (kind, title, question, preview,
+    labels)）。选项文字变化（权限框 Tab 附说明 "Yes, …"、提问框打字、首帧选项没画全）不算换了一个。"""
+    def ident(sig):
+        return sig[:4] if isinstance(sig, tuple) and len(sig) == 5 else sig
+    return ident(a) == ident(b)
+
+
 def _timer(delay: float, fn: Callable[[], None]) -> None:
     t = threading.Timer(delay, fn)
     t.daemon = True
@@ -173,6 +198,7 @@ class Notifier:
     CONFIRM_DELAY = 0.8       # 候选事件确认：状态保持这么久才响（屏幕抖动不响）
     QUIET_AFTER_RESET = 2.0   # reset 之后这么多秒内只更新基线
     TEST_GAP = 0.5            # 试听按钮的最小间隔
+    GAP_RETRIES = 3           # "需要操作"碰上全局间隔时最多推迟几次
 
     def __init__(self, get_config: Callable[[], dict], *, play: Optional[Callable[[str], bool]] = None,
                  clock: Callable[[], float] = time.monotonic,
@@ -225,6 +251,13 @@ class Notifier:
         rec = dict(kw, what=what, t=self._clock())
         self.history.append(rec)
         del self.history[:-50]
+        if what == "skip":
+            # 日志（app.log）只记 sid / 事件 / 原因，不记对话框内容。"需要操作"被跳过记 INFO，方便排查"为什么没响"；
+            # state_changed（确认延迟内对话框变了 / 消失了，屏幕抖动时很常见）与"完成"的跳过只记 DEBUG，免得刷屏
+            ev = kw.get("event")
+            reason = kw.get("reason")
+            lvl = logging.INFO if ev == "attention" and reason != "state_changed" else logging.DEBUG
+            log.log(lvl, "提示音跳过：%s %s（%s）", kw.get("sid") or "-", ev or "-", reason)
 
     # ------------------------------------------------------------ 会话生命周期（SessionManager 调用）
     def reset(self, sid: str) -> None:
@@ -236,6 +269,13 @@ class Notifier:
             st.saw_busy = False
             st.suppress = False
             st.quiet_until = self._clock() + self.QUIET_AFTER_RESET
+
+    def needs_baseline(self, sid: str) -> bool:
+        """reset() 之后还没观察到任何状态（SessionManager 据此在状态没变时也补交一次当前状态作基线：否则基线一直
+        空着，reset 之后第一次真正的变化——例如出现对话框——会被当成基线吞掉，一声不响）。"""
+        with self._lock:
+            st = self._st.get(sid)
+            return st is None or st.prev is None
 
     def forget(self, sid: str) -> None:
         with self._lock:
@@ -271,10 +311,11 @@ class Notifier:
             prev = st.prev
             now = self._clock()
             if prev in BASELINE_STATES or now < st.quiet_until:
+                log.debug("提示音基线：%s %s→%s sig=%s", sid, prev, state, _sig_tag(dialog_sig))
                 if state != prev:
                     st.gen += 1
                 st.prev, st.sig, st.saw_busy, st.suppress = state, dialog_sig, False, False
-                if state in WAIT_STATES:
+                if state in WAIT_STATES and dialog_sig is not None:
                     st.last_wait_sig, st.acted = dialog_sig, False   # 基线里已有的对话框：之后不再为它响
                 return
             if state != prev:
@@ -289,22 +330,55 @@ class Notifier:
                 st.suppress = False
             elif state in ("idle", "exited", "error", "starting"):
                 st.suppress = False
+            if state not in WAIT_STATES and st.last_wait_sig is None:
+                # 上次提醒的是"status=waiting 但没解析出对话框"：没有指纹可比，离开 waiting 就算结束，
+                # 之后再出现的 waiting 是新的一次（否则会一直被当成重复）
+                st.acted = True
             if state in WAIT_STATES:
-                entered = prev not in WAIT_STATES or (dialog_sig != st.sig and st.acted)
+                was_wait = prev in WAIT_STATES
+                if not was_wait:
+                    entered = True
+                elif dialog_sig is None:
+                    # 对话框没了、但 claude 的 session status 还停在 waiting（真机：回答 / 取消之后约 1s 才改回来）：
+                    # 这是刚才那个对话框的尾巴，不是新的"需要操作"。以前这里会被当成新的一次（sig 变了且 acted），
+                    # 停够确认延迟就在用户刚回答完时误响一声，并把"已提醒"记成 None → 下一个真正的对话框
+                    # （同样先 status=waiting 再画出来）被当成重复、一声不响
+                    entered = False
+                elif st.sig is None:
+                    # status=waiting 先到、对话框紧接着画出来：这才是进入这个对话框
+                    entered = True
+                    if st.last_wait_sig is None and not st.acted:
+                        st.last_wait_sig = dialog_sig   # 刚才已为"对话框还没画出来"的 waiting 提醒过：就是它，不再响
+                else:
+                    # 停在对话框里换了一个：只看种类 / 标题 / 问题 / 预览（附说明、选项文字变化 = 用户正在操作同一个框）
+                    entered = st.acted and not _same_dialog(dialog_sig, st.sig)
                 # 候选阶段**不**记录"已提醒"（last_wait_sig / acted）：只在真正播放或因设置关闭而跳过时记录，
                 # 否则候选被闪烁作废后，再回到同一个对话框会被当成"已提醒过"而永远不响
-                if entered and dialog_kind not in PANEL_KINDS and not (dialog_sig == st.last_wait_sig
-                                                                       and not st.acted):
+                if not entered:
+                    why = "same_dialog"
+                elif dialog_kind in PANEL_KINDS:
+                    why = "panel"
+                elif _same_dialog(dialog_sig, st.last_wait_sig) and not st.acted:
+                    why = "duplicate"   # 已经为这个对话框响过、用户还没操作（例如屏幕闪一下 busy 又回来）
+                else:
+                    why = None
                     fire = ("attention", st.gen)
+            else:
+                why = None
             st.sig = dialog_sig
+            # 每次 (状态, 对话框) 变化才调用，只记 DEBUG（--verbose）：没成为候选的原因也在这里
+            log.debug("提示音观察：%s %s→%s kind=%s sig=%s acted=%s 候选=%s", sid, prev, state, dialog_kind,
+                      _sig_tag(dialog_sig), st.acted, fire[0] if fire else (why or "-"))
         if fire is not None:
             event, gen = fire
             self._schedule(self.CONFIRM_DELAY, lambda: self._confirm(sid, jobid, event, gen, dialog_sig))
 
-    def _confirm(self, sid: str, jobid: str, event: str, gen: int, sig=None) -> None:
+    def _confirm(self, sid: str, jobid: str, event: str, gen: int, sig=None, tries: int = 0) -> None:
         """确认候选事件并（可能）播放。判断与记录都在同一把锁里，多个候选并发确认时也只会响一次。
         "完成"通过 muted / 状态没变两步检查即为本轮完成确认：在锁外回调 listeners（侧栏"新回复"），
-        之后的 disabled / local_stop_hook / global_gap 只决定响不响。"""
+        之后的 disabled / local_stop_hook / global_gap 只决定响不响。
+        "需要操作"碰上全局间隔（刚为别的会话 / 别的事件响过）不丢：等间隔过了再确认一次（仍停在同一个对话框才响，
+        最多 GAP_RETRIES 次）；tries > 0 = 这种重试，listeners 第一次确认时已经回调过，不再回调。"""
         cfg = self.settings()
         dup_local = False
         if event == "done" and jobid == LOCAL_JOBID:
@@ -313,6 +387,7 @@ class Notifier:
             except Exception:  # noqa: BLE001
                 dup_local = False
         done = attn = play = False
+        retry = None
         with self._lock:
             st = self._st.get(sid)
             if st is None:
@@ -326,14 +401,15 @@ class Notifier:
                     return
                 done = True
             else:
-                # 此刻仍停在同一个对话框即可（中间闪成 busy 再回来不影响）
-                if st.prev not in WAIT_STATES or st.sig != sig:
+                # 此刻仍停在同一个对话框即可（中间闪成 busy 再回来、选项文字补全 / 变化都不影响）
+                if st.prev not in WAIT_STATES or not _same_dialog(st.sig, sig):
                     self._note("skip", sid=sid, event=event, reason="state_changed")
                     return
-                if sig == st.last_wait_sig and not st.acted:
+                if _same_dialog(sig, st.last_wait_sig) and not st.acted:
                     self._note("skip", sid=sid, event=event, reason="duplicate")
                     return
-                attn = True
+                sig = st.sig   # 记录"已提醒"用此刻的指纹
+                attn = tries == 0
             now = self._clock()
             if not cfg["enabled"] or not cfg["on_" + event]:
                 if event == "attention":
@@ -342,7 +418,11 @@ class Notifier:
             elif dup_local:   # 本机 CLI 自己的 Stop hook 已经会 afplay：不重复响（"需要操作时"照常）
                 self._note("skip", sid=sid, event=event, reason="local_stop_hook")
             elif self._last_play is not None and now - self._last_play < self.GLOBAL_GAP:
-                self._note("skip", sid=sid, event=event, reason="global_gap")
+                if event == "attention" and tries < self.GAP_RETRIES:
+                    retry = self.GLOBAL_GAP - (now - self._last_play) + 0.05
+                    self._note("defer", sid=sid, event=event, reason="global_gap")
+                else:
+                    self._note("skip", sid=sid, event=event, reason="global_gap")
             else:
                 play = True
                 self._last_play = now
@@ -354,6 +434,9 @@ class Notifier:
             self._emit(sid, "attention")
         if play:
             self._do_play(cfg, sid=sid, event=event)
+        if retry is not None:
+            log.debug("提示音推迟：%s %s（global_gap，%.2fs 后再确认）", sid, event, retry)
+            self._schedule(retry, lambda: self._confirm(sid, jobid, event, gen, sig, tries + 1))
 
     def _do_play(self, cfg: dict, **kw) -> Optional[str]:
         try:
@@ -364,12 +447,17 @@ class Notifier:
             except ValueError:
                 self._note("skip", reason="no_sound", **kw)
                 return None
+        name = os.path.basename(path)
         if cfg["dry_run"]:
-            log.info("提示音（不播放）：%s %s", kw.get("event") or "test", os.path.basename(path))
+            log.info("提示音（不播放）：%s %s（%s）", kw.get("event") or "test", name, kw.get("sid") or "-")
             self._note("dry_run", path=path, **kw)
             return path
         self._note("play", path=path, **kw)
-        self._play(path)
+        ok = self._play(path)
+        if ok is False:
+            log.info("提示音没有播放出来：%s %s（%s）", kw.get("event") or "test", name, kw.get("sid") or "-")
+        else:
+            log.info("提示音：%s %s（%s）", kw.get("event") or "test", name, kw.get("sid") or "-")
         return path
 
     def test(self, sound: Optional[str] = None) -> str:

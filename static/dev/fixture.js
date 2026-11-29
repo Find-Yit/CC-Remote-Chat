@@ -16,7 +16,7 @@ import { initViz, _setBlobLoader, statPath, limitBlob, STAT_BATCH, BLOB_CONCURRE
 import { PreviewPanel } from '/static/preview.js';
 import { AutoSize } from '/static/autosize.js';
 import { PromptNav, promptsFromItems, mergePending, addPending, historyDir, recallInto } from '/static/prompthist.js';
-import { sessionStatus, rowClass, isUnread, docTitle, titleCount, unreadCount, APP_TITLE } from '/static/sessrow.js';
+import { sessionStatus, rowClass, isUnread, docTitle, titleCount, badgeCount, needsYou, isPanel, APP_TITLE } from '/static/sessrow.js';
 import * as PJ from '/static/projects.js';
 import { PromptMinimap, topPercent, MM_TARGET_OFFSET, minimapEntries } from '/static/minimap.js';
 import { ChangesButton, trackerOf, NOTE_TEXT, EAGER_LINES } from '/static/changes.js';
@@ -1589,9 +1589,24 @@ async function sessRowChecks() {
   // 行 class
   check(rowClass('unread', false) === 'sess unread' && rowClass('pending', true) === 'sess active attn' && rowClass('ready', true) === 'sess active'
     && rowClass('error', false) === 'sess' && rowClass('busy', false) === 'sess', '行 class：unread / attn / active，错误与运行中无底色');
-  // 窗口标题未读数（与原生壳 main.swift 同一规则）
-  const sts = [st(U), st(U, { busy: true }), st({ ...U, done_at: 1.8e9 }), st({}), st(U, { dialog: { kind: 'ask' } })];
-  check(unreadCount(sts) === 2 && docTitle(unreadCount(sts)) === '(2) ' + APP_TITLE && docTitle(0) === APP_TITLE, '标题未读数 = 显示「新回复」的行数：' + docTitle(unreadCount(sts)));
+  // 窗口标题 / 程序坞角标的数字（与原生壳 main.swift 同一规则）= 显示「新回复」的行 + 显示「待处理 / 待信任目录」的行
+  // （/model、/effort 面板不算；一个会话最多算 1）
+  const xi = (meta, x = {}) => ({ meta: { ...base, ...meta }, dialog: null, busy: false, subRunning: 0, jobEnded: false, localSeen: null, ...x });
+  const xs = [xi(U), xi(U, { busy: true }), xi({ ...U, done_at: 1.8e9 }), xi({}), xi(U, { dialog: { kind: 'question' } })];
+  check(badgeCount(xs) === 3 && docTitle(badgeCount(xs)) === '(3) ' + APP_TITLE && docTitle(0) === APP_TITLE,
+    '标题数字 = 新回复 + 待处理（新回复且待处理的同一行只算 1）：' + docTitle(badgeCount(xs)));
+  const pend = [xi({ state: 'waiting' }, { dialog: { kind: 'permission' } }), xi({ state: 'waiting' }), xi({ state: 'trust' }, { dialog: { kind: 'trust' } }),
+    xi({ state: 'waiting', dialog_kind: 'question' })];
+  check(badgeCount(pend) === 4 && pend.every((x) => needsYou(x)), '待处理（权限框 / 只有 status=waiting / 待信任目录 / 只有 meta.dialog_kind）都计入');
+  const panels = [xi({ state: 'waiting' }, { dialog: { kind: 'model' } }), xi({ state: 'waiting', dialog_kind: 'effort' }),
+    xi({ state: 'waiting', dialog_kind: 'model' }, { dialog: null })];
+  check(badgeCount(panels) === 0 && panels.every((x) => st(x.meta, x)[0] === 'pending') && isPanel({ dialog_kind: 'effort' }, null)
+    && !isPanel({ dialog_kind: 'model' }, { kind: 'question' }), '/model、/effort 面板（侧栏仍显示待处理）不计入');
+  check(badgeCount([xi({ ...U, state: 'waiting' }, { dialog: { kind: 'model' } })]) === 1
+    && badgeCount([xi({ ...U, state: 'waiting' }, { dialog: { kind: 'model' }, localSeen: U.done_at })]) === 0,
+    '面板压住的新回复照样算 1；已乐观标为已读就不算');
+  check(badgeCount([xi({ state: 'waiting', link: 'down' }), xi({ state: 'exited' }), xi({}, { busy: true }), xi({}, { subRunning: 1 })]) === 0,
+    '连接断开 / 已退出 / 运行中 / 子代理运行中都不计入');
   check(titleCount('(12) CC Remote Chat') === 12 && titleCount(APP_TITLE) === 0 && titleCount('(3)x') === 0 && titleCount('(ab) x') === 0, '标题前缀解析（程序坞角标）');
   // 样例侧栏：普通空闲 / 新回复 / 待处理 / 错误 / 选中×三种
   const side = h('div', { class: 'fx-side' });

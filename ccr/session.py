@@ -720,7 +720,12 @@ class SessionManager:
             self._pending_done_locked(s, state)
         key = (state, sig)
         if key == s.nt_key:
-            return
+            # 状态没变，但提示音状态机刚 reset 过（断线重连 / 重新附着 / 重新 watch）、还没有基线：照样交一次。
+            # 否则重连前后状态相同（例如一直在 busy）时基线一直空着，之后第一次真正的变化（出现对话框、
+            # 回复完成）会被当成基线吞掉
+            nb = getattr(self.notifier, "needs_baseline", None)
+            if not callable(nb) or not nb(s.sid):
+                return
         s.nt_key = key
         try:
             self.notifier.observe(s.sid, s.jobid, state, (d or {}).get("kind"), sig, bool(st.get("interrupted")))

@@ -1024,6 +1024,21 @@ class TestCli2_1_332(unittest.TestCase):
             self.assertNotIn("to select", r["status_line"], name)
         self.assertEqual(C332("agents_focus_stopped")["agents_panel"][1]["state"], "stopped")
 
+    def test_question_in_named_session(self):
+        """会话有名字时提问框下面多一条 "──── 名字 ─" 下边框（2026-11-30 真机）：仍是 question，选项 / 提示行完整。
+        以前把这条下边框当成对话框起点 → generic、没有选项（卡片点不了、自由输入 400）。"""
+        r = C332("ask_named_session")
+        d = r["dialog"]
+        self.assertEqual((d["kind"], d["title"], d["question"]), ("question", "宠物偏好", "你更喜欢猫还是狗？"))
+        self.assertEqual([o["label"] for o in d["options"]], ["猫", "狗", "Type something.", "Chat about this"])
+        self.assertEqual([o["free_text"] for o in d["options"]], [False, False, True, False])
+        self.assertTrue(d["options"][0]["selected"])
+        self.assertEqual(d["hints"], "Enter to select · ↑/↓ to navigate · Esc to cancel")
+        self.assertFalse(any("宠物偏好" not in l and "AskUserQuestion" in l for l in d["lines"]))   # 下边框不在区域里
+        self.assertFalse(r["input"]["visible"])
+        from ccr import session as S
+        self.assertIsNotNone(S._dialog_tail_guard((FIX / "cli_2_1_332" / "ask_named_session.txt").read_text("utf-8")))
+
     def test_all_frames_sane(self):
         for p in sorted((FIX / "cli_2_1_332").glob("*.txt")):
             r = parse_screen(p.read_text(encoding="utf-8"))

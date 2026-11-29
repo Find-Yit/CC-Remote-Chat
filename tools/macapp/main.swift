@@ -638,7 +638,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     func updateTitle() {
         let t = (webView.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         window.title = t.isEmpty ? kAppName : t
-        // 侧栏「新回复」：页面把未读数写在标题前缀 "(n) "（static/sessrow.js docTitle）→ 程序坞角标。
+        // 侧栏「新回复」+「待处理 / 待信任目录」（/model、/effort 面板不算）：页面把会话数写在标题前缀 "(n) "
+        // （static/sessrow.js badgeCount / docTitle）→ 程序坞角标。这里只解析前缀，口径全在页面里。
         // 关窗只是 orderOut，页面和 SSE 还活着，标题照常变化，所以关窗后角标也会更新
         let n = Self.unreadCount(t)
         let badge: String? = n > 0 ? "\(n)" : nil

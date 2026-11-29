@@ -422,6 +422,10 @@ def _find_dialog_start(lines: List[str]) -> Optional[int]:
         nxt = next((l for l in lines[i + 1:] if l.strip()), None)
         if nxt is not None and _OPT_RE.match(nxt):
             continue  # 对话框内部的分隔线（如 AskUserQuestion 的 "4. Chat about this" 之上）
+        if nxt is None and i != rules[0]:
+            # 屏幕最底下、后面什么都没有的横线：对话框的下边框（CLI 2.1.332：会话有名字时提问框下面多一条
+            # "──── 会话名 ─"，fixtures/cli_2_1_332/ask_named_session.txt），不是起点
+            continue
         return i
     return None
 
@@ -695,6 +699,8 @@ def _parse_trust(body: List[str], d: Dict) -> None:
 def _parse_dialog(region: List[str]) -> Dict:
     body = [l.rstrip() for l in region[1:]]  # 去掉顶边横线
     body = _strip_blank_edges(body)
+    if len(body) > 1 and _is_rule(body[-1]):
+        body = _strip_blank_edges(body[:-1])   # 下边框（会话有名字时的 "──── 会话名 ─"，见 _find_dialog_start）
     hints, hidx = _hints_of(body)
     content = body[:hidx] if hidx >= 0 else body
     d: Dict = {"kind": "generic", "title": "", "lines": body, "options": [], "hints": hints}

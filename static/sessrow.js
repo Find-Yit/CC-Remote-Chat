@@ -44,7 +44,8 @@ export function rowClass(st, active) {
   return 'sess' + (active ? ' active' : '') + (st === 'unread' ? ' unread' : st === 'pending' ? ' attn' : '');
 }
 
-/** 窗口标题：有新回复时 "(n) CC Remote Chat"（原生壳据此设置程序坞角标），否则 "CC Remote Chat" */
+/** 窗口标题：有要你看 / 要你处理的会话时 "(n) CC Remote Chat"（原生壳据此设置程序坞角标，n 见 badgeCount），
+ * 否则 "CC Remote Chat" */
 export function docTitle(n, base = APP_TITLE) {
   return n > 0 ? '(' + n + ') ' + base : base;
 }
@@ -55,9 +56,30 @@ export function titleCount(title) {
   return m ? Number(m[1]) : 0;
 }
 
-/** 有新回复的行数（statuses = 各行 sessionStatus 的结果） */
-export function unreadCount(statuses) {
+/** 本程序（或用户自己输入命令）打开的 /model、/effort 面板：不是 claude 在等你，不算「需要你处理」
+ * （与提示音 ccr/notify.py 的 PANEL_KINDS 同一口径）。没有屏幕帧时看 meta.dialog_kind。 */
+export const PANEL_KINDS = ['model', 'effort'];
+
+export function isPanel(meta, dialog) {
+  const k = (dialog && dialog.kind) || (meta && meta.dialog_kind) || '';
+  return PANEL_KINDS.includes(k);
+}
+
+/**
+ * 这一行算不算进窗口标题 / 程序坞角标的数字：侧栏显示「新回复」，或显示「待处理 / 待信任目录」（/model、/effort
+ * 面板除外；面板压住的新回复照样算）。x 与 sessionStatus 相同；st = sessionStatus(x)（不给就现算）。
+ */
+export function needsYou(x, st = null) {
+  const s = st || sessionStatus(x);
+  if (s[0] === 'unread') return true;
+  if (s[0] !== 'pending') return false;
+  const m = (x && x.meta) || {};
+  return !isPanel(m, x.dialog) || isUnread(m, x.localSeen);
+}
+
+/** 窗口标题 / 程序坞角标的数字 = needsYou 的行数（一个会话最多算 1）。xs = 各行 sessionStatus 的输入 */
+export function badgeCount(xs) {
   let n = 0;
-  for (const st of statuses) if (st && st[0] === 'unread') n++;
+  for (const x of xs) if (x && needsYou(x)) n++;
   return n;
 }

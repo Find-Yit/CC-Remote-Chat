@@ -6,6 +6,7 @@ import os
 import pathlib
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -250,6 +251,209 @@ class TestTransitions(Base):
         self.obs("waiting", "permission", x)
         self.settle()
         self.assertEqual(len(self.played), 1)
+
+    # ---------------------------------------------------------------- 真机（CLI 2.1.332）的 status 时序（v2.28）
+    # claude 的 session status（~/.claude/sessions/*.json）与屏幕不同步：出现对话框时 status=waiting 先到（屏幕还没画出
+    # 对话框 → waiting 且指纹 None，约 10ms 后才是 waiting(对话框)）；回答 / 取消之后对话框先没了、status 约 1s 后才从
+    # waiting 改回来（waiting 且指纹 None）。见 tmp 实例真机日志（提问框 4 种回答方式各一轮）。
+    Q1 = ("question", "颜色偏好", "你更喜欢红色还是蓝色？", (), ("红色", "蓝色", "Chat about this"))
+    Q2 = ("question", "动物偏好", "你更喜欢猫还是狗？", (), ("猫", "狗", "Chat about this"))
+
+    def attn_plays(self):
+        return [h for h in self.n.history if h.get("event") == "attention" and h["what"] in ("play", "dry_run")]
+
+    def real_dialog(self, sig, kind="question"):
+        """busy → waiting(None)（status 先到）→ 10ms 后 waiting(对话框)。"""
+        self.obs("busy")
+        self.obs("waiting", None, None)
+        self.clock.t += 0.01
+        self.obs("waiting", kind, sig)
+        self.settle()
+
+    def real_answer(self, lag=1.0):
+        """用户（看了几秒后）回答（choose → user_acted）→ 对话框没了但 status 还是 waiting → lag 秒后 status 改回来（busy）。"""
+        self.clock.t += 3.0
+        self.n.user_acted("s1")
+        self.obs("waiting", None, None)
+        self.clock.t += lag
+        self.sched.run()          # 确认延迟（0.8s）在 status 滞后期间到期
+        self.obs("busy")
+
+    def test_status_lag_after_answer_no_false_alarm_and_next_dialog_rings(self):
+        """修复前：回答后 waiting(None) 停够 0.8s → 误响一声并把"已提醒"记成 None；下一个对话框先 waiting(None)
+        （= 已提醒过的 None、用户没操作过 → 重复）再 waiting(Q2)（停在 waiting 里换对话框但 acted=False → 不算进入）→ 不响。"""
+        self.baseline("idle")
+        self.real_dialog(self.Q1)
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.real_answer(lag=1.0)
+        self.assertEqual(len(self.attn_plays()), 1)      # 回答之后不误响
+        self.obs("idle")
+        self.settle()
+        self.real_dialog(self.Q2)
+        self.assertEqual(len(self.attn_plays()), 2)      # 下一个对话框照常响
+        # 同一个问题再问一次（用户回答过）：也算新的一次
+        self.real_answer(lag=1.2)
+        self.real_dialog(self.Q2)
+        self.assertEqual(len(self.attn_plays()), 3)
+        # 取消对话框（Esc）同样有 status 滞后
+        self.clock.t += 3.0
+        self.n.user_acted("s1")
+        self.n.suppress_done("s1")
+        self.obs("waiting", None, None)
+        self.clock.t += 1.0
+        self.sched.run()
+        self.obs("idle")
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 3)
+        self.real_dialog(self.Q1)
+        self.assertEqual(len(self.attn_plays()), 4)
+
+    def test_status_leads_dialog_by_more_than_confirm_delay(self):
+        """status=waiting 比对话框早到超过 0.8s（服务器会话 status 与屏幕分别轮询）：为 waiting(None) 响一次，
+        对话框画出来后不再响第二次；回答后下一个对话框照常响。"""
+        self.baseline("busy")
+        self.obs("waiting", None, None)
+        self.settle(1.0)
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.obs("waiting", "question", self.Q1)
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.obs("busy")                                  # 闪一下再回来：仍是同一个
+        self.obs("waiting", "question", self.Q1)
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.real_answer()
+        self.real_dialog(self.Q2)
+        self.assertEqual(len(self.attn_plays()), 2)
+
+    def test_unparsed_waiting_not_duplicate_across_episodes(self):
+        """status=waiting 但一直没解析出对话框（None）：提醒过一次后离开 waiting，下一次 waiting(None) 是新的一次
+        （None 没有指纹可比，不能一直当成"同一个对话框"）。"""
+        self.baseline("busy")
+        self.obs("waiting", None, None)
+        self.settle()
+        self.obs("busy")
+        self.obs("idle")
+        self.settle()
+        self.obs("busy")
+        self.obs("waiting", None, None)
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 2)
+
+    def test_baseline_waiting_none_does_not_swallow_later_dialog(self):
+        """reset 后的基线正好是 waiting(None)（status 滞后）：之后真正的对话框照常响。"""
+        self.n.reset("s1")
+        self.obs("waiting", None, None)
+        self.clock.t += 3
+        self.obs("busy")
+        self.obs("idle")
+        self.settle()
+        self.real_dialog(self.Q1)
+        self.assertEqual(len(self.attn_plays()), 1)
+
+    def test_amend_and_typing_in_same_dialog_not_new(self):
+        """权限框 Tab 附说明（选项变成 "Yes, …"）、提问框打字：user_acted 在按键之前调用，但同一个对话框（种类 / 标题 /
+        问题 / 预览相同）只是选项文字变化，不算新的对话框。"""
+        p = ("permission", "Bash command", "Do you want to proceed?", ("touch /tmp/x",), ("Yes", "No"))
+        p2 = ("permission", "Bash command", "Do you want to proceed?", ("touch /tmp/x",), ("Yes, 小心点", "No"))
+        self.baseline("busy")
+        self.obs("waiting", "permission", p)
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.n.user_acted("s1")
+        self.obs("waiting", "permission", p2)
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.real_answer()
+        self.real_dialog(("permission", "Bash command", "Do you want to proceed?", ("rm x",), ("Yes", "No")),
+                         kind="permission")
+        self.assertEqual(len(self.attn_plays()), 2)
+
+    def test_first_frame_options_incomplete(self):
+        """对话框首帧选项没画全、下一帧补全（同一个对话框）：确认时按"同一个对话框"判断，照样响一次。"""
+        self.baseline("busy")
+        self.obs("waiting", "question", self.Q1[:4] + (("红色",),))
+        self.clock.t += 0.3
+        self.obs("waiting", "question", self.Q1)
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.settle()
+        self.assertEqual(len(self.attn_plays()), 1)
+
+    def test_attention_deferred_by_global_gap(self):
+        """别的会话刚响过（全局 1.5s 间隔内）：需要操作不丢，间隔过了仍停在对话框就补响；listeners 只回调一次。"""
+        ev = []
+        self.n.add_listener(lambda sid, kind: ev.append((sid, kind)), kinds=("attention",))
+        self.baseline("idle", sid="a")
+        self.baseline("busy", sid="b")
+        self.obs("busy", sid="a")
+        self.obs("idle", sid="a")
+        self.clock.t += 1.0
+        self.sched.run()                                  # a 完成：响
+        self.obs("waiting", "question", self.Q1, sid="b")
+        self.clock.t += 0.8
+        self.sched.run()                                  # b 的对话框：离上次 0.8s < 1.5s → 推迟
+        self.assertEqual(len(self.attn_plays()), 0)
+        self.assertEqual(ev, [("b", "attention")])
+        self.clock.t += 1.0
+        self.sched.run()
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.assertEqual(ev, [("b", "attention")])
+        # 推迟期间用户已经回答：不补响
+        self.n.user_acted("b")
+        self.obs("busy", sid="b")
+        self.clock.t += 5
+        self.obs("busy", sid="a")
+        self.obs("idle", sid="a")
+        self.clock.t += 1.0
+        self.sched.run()
+        self.obs("waiting", "question", self.Q2, sid="b")
+        self.clock.t += 0.8
+        self.sched.run()
+        self.assertEqual([h["what"] for h in self.n.history[-1:]], ["defer"])
+        self.n.user_acted("b")
+        self.obs("busy", sid="b")
+        self.clock.t += 1.0
+        self.sched.run()
+        self.assertEqual(len(self.attn_plays()), 1)
+        self.assertEqual(self.n.history[-1]["reason"], "state_changed")
+
+    def test_logging(self):
+        """app.log：真正播放 / dry_run、"需要操作"被跳过（原因）记 INFO，只含 sid、事件、声音名、原因，不含对话框内容；
+        state_changed 与"完成"的跳过只记 DEBUG。"""
+        q = ("question", "机密标题", "机密问题？", ("机密预览",), ("机密选项", "No"))
+        lg = logging.getLogger("ccr.notify")
+        old = lg.level
+        lg.setLevel(logging.DEBUG)
+        self.addCleanup(lg.setLevel, old)
+        with self.assertLogs("ccr.notify", "DEBUG") as cm:
+            self.baseline("busy")
+            self.obs("waiting", "question", q)
+            self.settle()                                   # 播放
+            self.obs("busy")
+            self.obs("waiting", "question", q)
+            self.settle()                                   # 同一个对话框闪回来：不成为候选（DEBUG duplicate）
+            self.n.user_acted("s1")
+            self.obs("busy")
+            self.obs("waiting", "question", q)
+            self.obs("busy")
+            self.settle()                                   # state_changed（DEBUG）
+            self.cfg.update(notify_on_attention=False)
+            self.obs("waiting", "question", q)
+            self.settle()                                   # disabled（INFO）
+        text = "\n".join(cm.output)
+        self.assertNotIn("机密", text)
+        info = [r.getMessage() for r in cm.records if r.levelno == logging.INFO]
+        self.assertEqual(info, ["提示音：attention Blow.aiff（s1）", "提示音跳过：s1 attention（disabled）"])
+        for why in ("state_changed", "候选=duplicate"):
+            self.assertTrue(any(r.levelno == logging.DEBUG and why in r.getMessage() for r in cm.records), why)
+        self.cfg.update(notify_dry_run=True, notify_on_attention=True)
+        self.n.user_acted("s1")
+        self.obs("busy")
+        with self.assertLogs("ccr.notify", "INFO") as cm:
+            self.obs("waiting", "question", q)
+            self.settle()
+        self.assertEqual([r.getMessage() for r in cm.records], ["提示音（不播放）：attention Blow.aiff（s1）"])
 
     def test_panels_and_trust(self):
         self.baseline("idle")
@@ -688,6 +892,76 @@ class TestSessionIntegration(SessionBase):
         done_at = m.get_meta(sid)["done_at"]
         self.assertEqual(m.get_meta(sid)["state"], "waiting")                  # 对话框不改 done_at
         self.assertEqual(m.get_meta(sid)["done_at"], done_at)
+
+    def real_notifier(self):
+        n = N.Notifier(lambda: dict(self.cfg), play=lambda _p: True, sound_dir=None)
+        n.CONFIRM_DELAY = 0.05
+        n.QUIET_AFTER_RESET = 0.0
+        n.GLOBAL_GAP = 0.0
+        p = mock.patch.object(N, "sound_path", return_value="/System/Library/Sounds/Blow.aiff")
+        p.start()
+        self.addCleanup(p.stop)
+        return n
+
+    @staticmethod
+    def attn_plays(n):
+        return [h for h in n.history if h.get("event") == "attention" and h["what"] in ("play", "dry_run")]
+
+    def test_status_lag_like_real_cli(self):
+        """真机时序走 SessionManager：status=waiting 先到 → 提问框；choose 回答后对话框没了、status 还停在 waiting；
+        之后下一个提问框。修复前：回答后误响一声，下一个提问框不响。"""
+        n = self.real_notifier()
+        m = self.mgr_with(n)
+        sid = self.start(m)
+        t = self.tui(sid)
+        status = ["idle"]
+        t.status = lambda: status[0]
+
+        def set_status(v):   # 模拟 node agent 读到 session json 变化
+            status[0] = v
+            m._on_link_event("12345", {"ev": "session", "sid": sid, "data": {"status": v, "pid": 200}})
+
+        for i in range(3):
+            t.busy = True
+            set_status("busy")
+            m._fresh(m._get(sid))
+            self.assertTrue(wait_until(lambda: m.get_meta(sid)["state"] == "busy", 3))
+            set_status("waiting")                            # status 先到，屏幕还没有对话框
+            self.assertTrue(wait_until(lambda: m.get_meta(sid)["state"] == "waiting", 3))
+            t.busy, t.view, t.sel = False, "ask", 0
+            m._fresh(m._get(sid))
+            self.assertTrue(wait_until(lambda: len(self.attn_plays(n)) == i + 1, 3), n.history)
+            d = m.get_screen(sid)["state"]["dialog"]
+            self.assertEqual(d["kind"], "question")
+            m.choose(sid, 0, expect=S.dialog_fingerprint(d))   # 对话框没了，status 仍是 waiting（滞后）
+            m._fresh(m._get(sid))
+            self.assertTrue(wait_until(lambda: m.get_meta(sid)["state"] == "waiting"
+                                       and not m.get_screen(sid)["state"]["dialog"], 3))
+            time.sleep(0.4)                                  # 滞后远超确认延迟
+            self.assertEqual(len(self.attn_plays(n)), i + 1, n.history)   # 回答之后不误响
+            set_status("idle")
+            self.assertTrue(wait_until(lambda: m.get_meta(sid)["state"] == "idle", 3))
+
+    def test_reset_with_unchanged_state_keeps_baseline(self):
+        """reset（断线重连 / 重新附着 / 重新 watch）之后状态没变（一直 busy）：仍要补一次基线，
+        之后出现的对话框照常响。修复前：nt_key 没变 → 不观察 → 基线空着 → 对话框被当成基线吞掉。"""
+        n = self.real_notifier()
+        m = self.mgr_with(n)
+        sid = self.start(m)
+        t = self.tui(sid)
+        t.busy = True
+        m._fresh(m._get(sid))
+        self.assertTrue(wait_until(lambda: m.get_meta(sid)["state"] == "busy", 3))
+        nw = len(self.rem.ops("watch"))
+        m._on_link_state("12345", "connecting")               # 断线重连中：reset
+        m._on_link_state("12345", "ready")                    # 重连好：重新附着（再 reset + watch）
+        self.assertTrue(wait_until(lambda: len(self.rem.ops("watch")) > nw, 3))
+        self.assertTrue(self.rem.links[-1].sync())
+        self.assertTrue(wait_until(lambda: not n.needs_baseline(sid), 3))
+        self.assertEqual(m.get_meta(sid)["state"], "busy")
+        t.view = "perm"
+        m._fresh(m._get(sid))
+        self.assertTrue(wait_until(lambda: len(self.attn_plays(n)) == 1, 3), n.history)
 
     def test_default_is_silent(self):
         m = self.mgr()

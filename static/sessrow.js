@@ -65,13 +65,21 @@ export function isPanel(meta, dialog) {
   return PANEL_KINDS.includes(k);
 }
 
+/** Codex 在等你（等你审批 / 等你回答，SPEC §17.8）：c = 本页的任务计数或会话 meta.codex（{waiting, approvals…}） */
+export function codexWaiting(c) {
+  return !!(c && typeof c === 'object' && (Number(c.waiting) > 0 || Number(c.approvals) > 0));
+}
+
 /**
  * 这一行算不算进窗口标题 / 程序坞角标的数字：侧栏显示「新回复」，或显示「待处理 / 待信任目录」（/model、/effort
- * 面板除外；面板压住的新回复照样算）。x 与 sessionStatus 相同；st = sessionStatus(x)（不给就现算）。
+ * 面板除外；面板压住的新回复照样算），或 Codex 在等你审批 / 回答（x.codex = 计数，§17.8）。
+ * x 与 sessionStatus 相同；st = sessionStatus(x)（不给就现算）。
  */
 export function needsYou(x, st = null) {
   const s = st || sessionStatus(x);
   if (s[0] === 'unread') return true;
+  // claude 退出了 Codex 任务照样可能在等你（连接还在就继续跟）；连接断开 / 不再跟踪的后端不再计数
+  if (x && codexWaiting(x.codex !== undefined ? x.codex : (x.meta || {}).codex)) return true;
   if (s[0] !== 'pending') return false;
   const m = (x && x.meta) || {};
   return !isPanel(m, x.dialog) || isUnread(m, x.localSeen);
@@ -82,4 +90,20 @@ export function badgeCount(xs) {
   let n = 0;
   for (const x of xs) if (x && needsYou(x)) n++;
   return n;
+}
+
+/**
+ * 侧栏行的 Codex 标记（SPEC §17.5 / §17.8；不影响排序与「在干活」判断；在等你的算进角标数字，见 needsYou）。
+ * c = {running, waiting, approvals}（本页已收到的任务计数优先，没有时用会话 meta.codex）→ {kind:'ask'|'run', text, title} | null：
+ * 有待批审批 = 琥珀「Codex 等你审批」；有待答提问 = 琥珀「Codex 在问」；有任务在跑 = 小的 Codex 在跑标记（数字 = 在跑的任务数）。
+ */
+export function codexMark(c) {
+  if (!c || typeof c !== 'object') return null;
+  const w = Math.max(0, Math.floor(Number(c.waiting) || 0));
+  const r = Math.max(0, Math.floor(Number(c.running) || 0));
+  const a = Math.max(0, Math.floor(Number(c.approvals) || 0));
+  if (a > 0) return { kind: 'ask', text: 'Codex 等你审批', title: a + ' 个 Codex 审批请求等你批准' + (w > 1 ? '（共 ' + w + ' 个任务在等你）' : '') + (r ? '，另有 ' + r + ' 个在跑' : '') + '（打开会话后点输入框上方的「去处理」）' };
+  if (w > 0) return { kind: 'ask', text: 'Codex 在问', title: w + ' 个 Codex 任务在等回答' + (r ? '，另有 ' + r + ' 个在跑' : '') + '（打开会话后点输入框上方的提问卡回答）' };
+  if (r > 0) return { kind: 'run', text: String(r), title: r + ' 个 Codex 任务在跑' };
+  return null;
 }

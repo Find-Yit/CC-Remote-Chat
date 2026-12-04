@@ -11,6 +11,8 @@ fixtures/tui_screens_*.ndjson（真实 Claude Code v2.1.330 的画面）。
          Bash 假装起 http.server；toolUseResult 带 structuredPatch（只写 HOME 以内的演示文件）
   /shot  （可视化演示）MCP 截图（tool_result = [text, image, text]）、Bash 保存截图到 ccr-demo/shot.png、
          Read 该图片（toolUseResult.file.base64 重复一份），回复里用 markdown 图片引用它
+  /codex （Codex 任务演示，SPEC §17）写一条 Bash tool_use「cd <cwd> && codexctl start fake_codex_demo …」，
+         fake agent 的假 codexd 任务挂到这张卡片上（只写 transcript，不执行任何命令）
   /bg    运行一个较慢的 Bash 命令，下方显示 "(ctrl+b ctrl+b (twice) to run in background)"；Ctrl+B 转入后台
          （"Ran 1 shell command"，底栏 "· 1 shell"，结束行 "… · 1 shell still running"）
 忙时提交的消息进入队列：显示连续的 "❯ <消息>" + 一行共用的 "⎿  Queued · ctrl+x ctrl+s to send now"，输入框占位
@@ -1830,6 +1832,8 @@ class FakeClaude(object):
             gen = self.turn_bg(text)
         elif "/todo" in text:
             gen = self.turn_todo(text)
+        elif "/codex" in text:
+            gen = self.turn_codex(text)
         else:
             gen = self.turn_reply(text)
         self.start_turn(gen)
@@ -1907,6 +1911,22 @@ class FakeClaude(object):
                 "本地预览：http://127.0.0.1:8123/ （fake：服务器没有真正启动）。\n\n"
                 "- 标题已改为“CCR 可视化演示页”\n- 图标：`%s/logo.png`" % (rel, rel, rel, rel))
         for dd in self.stream(["网页已生成：%s/index.html" % rel, "本地预览：http://127.0.0.1:8123/"]):
+            yield dd
+        self.finish(text)
+
+    def turn_codex(self, msg):
+        """/codex（SPEC §17.3 fake）：仿 Claude 用 codexctl 启动 codexd 任务——写一条 Bash tool_use
+        「cd <cwd> && codexctl start fake_codex_demo …」及其结果。fake agent 的假任务 fake_codex_demo 据此挂到这张卡片上。
+        绝不执行任何命令。"""
+        yield self.think
+        cmd = "cd %s && codexctl start fake_codex_demo --model gpt-6.2-sol --effort high --by Opus" % shlex.quote(self.cwd)
+        tid = self._demo_tool("Bash", {"command": cmd, "description": "启动 Codex 任务 fake_codex_demo"},
+                              "Bash(%s)" % cmd, "已启动 fake_codex_demo")
+        out = "已启动 fake_codex_demo（驱动 pid 4242，model=gpt-6.2-sol effort=high）（fake：没有真正启动）"
+        self._tool_result_full(tid, out, {"stdout": out, "stderr": "", "interrupted": False, "isImage": False})
+        yield self.delay
+        text = "已用 codexctl 启动 Codex 任务 `fake_codex_demo`（fake 演示）。它的进展会显示在这张 Bash 卡片下方和输入框上方的 Codex 托盘里。"
+        for dd in self.stream([text]):
             yield dd
         self.finish(text)
 

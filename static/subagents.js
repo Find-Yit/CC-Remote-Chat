@@ -5,7 +5,7 @@
 import { h, icon, truncate } from './dom.js';
 import {
   createState, ensureSession, applyTranscript, mountSession, scrollToBottom, flushNow,
-  subagentComplete, setSubagentDetail, saStatusIcon, saStatusLine, saElapsed, fmtElapsed, SA_STATUS_TEXT,
+  subagentComplete, setSubagentDetail, saStatusIcon, saStatusLine, saElapsed, fmtElapsed, SA_STATUS_TEXT, refreshTool,
 } from './render.js';
 import { renderMarkdown } from './markdown.js';
 
@@ -43,8 +43,9 @@ function bodyEntries(entries) {
 }
 
 export class SubagentUI {
-  constructor({ api, toast, stopper }) {
+  constructor({ api, toast, stopper, onOpen }) {
     this.api = api;
+    this.onOpen = onOpen || null;   // 抽屉打开前（app.js：关掉与它互斥的 Codex 面板，§17.5）
     this.toast = toast || (() => {});
     this.stopper = stopper || null;   // agentstop.js 的 AgentStopper（回放页 / 测试可以不给）
     this.stopKey = '';
@@ -175,6 +176,7 @@ export class SubagentUI {
     if (!s || !aid) return;
     if (this.drawer && this.drawer.s === s && this.drawer.aid === aid) { this.renderDrawerHead(); return; }
     this.close(true);
+    if (this.onOpen) this.onOpen();
     const host = document.querySelector('main.main') || document.body;
     const els = {};
     els.st = h('span', { class: 'sa-st' });
@@ -210,6 +212,13 @@ export class SubagentUI {
       for (const el of document.querySelectorAll('.sa-drawer-open')) el.classList.remove('sa-drawer-open');
     }
     if (!silent) { this.trayKey = ''; this.renderTray(); }
+  }
+
+  /** 抽屉里的 Bash 卡重画（Codex 任务的锚点变了：任务卡挂在 Bash 卡下方，§17.5） */
+  refreshTools() {
+    const d = this.drawer;
+    if (!d || !d.ps) return;
+    for (const t of d.ps.tools.values()) if (t.name === 'Bash') refreshTool(d.ps, t.toolId);
   }
 
   makeView(s, aid) {

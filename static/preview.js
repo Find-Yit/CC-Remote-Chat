@@ -317,7 +317,7 @@ export class PreviewPanel {
       where = tab.path;
       const inf = tab.info;
       acts.push(btn('refresh', '刷新', () => this.reload(tab, true)));
-      if (!inf || inf.downloadable) acts.push(btn('download', '下载', () => srvDownload(s, tab.path)));
+      if (!inf || inf.downloadable) acts.push(btn('download', '下载', () => srvDownload(s, tab.path, tab.alts)));   // 还没查过时也去候选位置找
       if (inf && inf.url && inf.kind !== 'binary' && !inf.too_large) acts.push(btn('external', '在浏览器中打开', () => window.open(inf.url, '_blank', 'noopener,noreferrer')));
       acts.push(btn('copy', '复制路径', () => copyPath(tab.path)));
     } else if (tab.kind === 'file') {
@@ -348,6 +348,10 @@ export class PreviewPanel {
     const short = where.length > 64 ? '…' + where.slice(-63) : where;
     const parts = [h('div', { class: 'pv-where mono', title: where }, short)];
     if (tab.kind === 'file' && isSrv(s)) parts.unshift(h('span', { class: 'pv-srv-tag', title: '服务器上的文件（经计算节点的 agent 只读取回）' }, icon('server'), '服务器'));
+    if (tab.kind === 'file' && tab.altFrom && tab.altFrom !== tab.path) {
+      // 相对路径按主路径不存在、在候选位置找到的文件（§10.3 / §10.10）：路径栏是真实路径，这里再说明一下
+      parts.push(h('span', { class: 'pv-alt', title: tab.altFrom + ' 不存在；打开的是在其它位置找到的 ' + tab.path }, '其它位置'));
+    }
     if (meta) parts.push(h('span', { class: 'pv-meta muted' }, meta));
     if (tab.kind === 'file' && tab.enc) parts.push(h('span', { class: 'pv-enc' + (tab.enc.lossy ? ' lossy' : ''), title: tab.enc.title }, tab.enc.label));
     parts.push(h('div', { class: 'pv-acts' }, acts));

@@ -13,6 +13,8 @@
 红线：除 ~/.cc-remote-chat/keys/<指纹>.json（用户选择了 API key 时由 start 写入，0600、O_NOFOLLOW，
 内容严格为 {"env":{"ANTHROPIC_AUTH_TOKEN":…[,"ANTHROPIC_BASE_URL":…]}}，见 write_key_file）外不写任何文件，
 绝不写 ~/.claude*；
+Codex 任务（codexd，SPEC §17）：只读登记表与任务的 run/state.json、run/feed.jsonl；用户在界面上点「插话 / 排队 / 打断 / 回答」时
+调用用户自己的 codexctl（子命令白名单、--by 用户、argv 列表），由 codexctl 写 codexd 自己的文件，本脚本不直接写；
 不设置任何环境变量；tmux 一律 -L ccr -f /dev/null（本机模式可由 --tmux-label 换成别的名字，内置模式用 ccr-app）；
 claude 参数逐项白名单；按键白名单；文本经 load-buffer 的 stdin 传入，绝不经 shell 拼接。
 明文 API key 只经 stdin 的 JSON 请求到达，不进 argv/env/日志/错误信息（argv 里只有 key 文件路径）。
@@ -26,6 +28,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -2009,6 +2012,945 @@ def op_blob(p):
     return {"media_type": mt if isinstance(mt, str) and len(mt) <= 64 else None, "data": b64}
 
 
+# ------------------------------------------------------------------ Codex 任务（codexd，SPEC §17）
+# 只读：<CODEXD_HOME>/registry.jsonl 与登记表里任务目录下的 run/state.json、run/feed.jsonl（O_NOFOLLOW、普通文件、有上限）。
+# 绝不读 ~/.codexd/homes/**、~/.codex/**、run/raw/、任何 config.toml；写只经 codexctl（子命令白名单 + --by 用户，见 op_codex_ctl）。
+# 跟踪与 tmux 监视（Watcher）分开：单独一个线程，NFS 上的 stat 不拖慢抓屏；会话退出后只要连接还在就继续跟。
+CODEX_FEED_TAIL = 4 * 1024 * 1024      # 第一次只读 feed 最后这么多（从下一个换行开始，truncated_head）
+CODEX_FEED_READ = 4 * 1024 * 1024      # 每个任务每次最多读这么多
+CODEX_STATE_MAX = 256 * 1024
+CODEX_REG_MAX = 8 * 1024 * 1024
+CODEX_REG_INTERVAL = 5.0               # 登记表每 5 秒 stat 一次，变了才重读
+CODEX_ASSOC_INTERVAL = 5.0             # 关联每 5 秒重算一次（刚 start 的任务 run/ 文件可能还没生成）
+CODEX_TICK = 1.0
+CODEX_SLOW = 10.0                      # 已结束且 10 分钟没变化的任务：每 10 秒才 stat 一次
+CODEX_QUIET = 600.0
+CODEX_MAX_TASKS = 50                   # 每个会话最多跟 50 个任务（最近更新的优先）
+CODEX_MAX_HINTS = 200
+CODEX_MAX_IDS = 20
+CODEX_TEXT_MAX = 20000
+CODEX_EXTRA_STR = 4000
+CODEX_DIFF_MAX = 20000
+CODEX_REC_MAX = 64 * 1024              # 单条记录序列化上限（超了只留 actor/kind/seq/ts 与前 2000 字符 text）
+CODEX_BATCH = 300
+CODEX_BATCH_BYTES = 512 * 1024
+CODEX_MISS_ROUNDS = 3                  # 任务从关联里消失：连续 3 轮或 5 秒都不在才发 removed
+CODEX_MISS_SECS = 5.0
+CODEX_ENDED = ("done", "failed", "stopped", "blocked", "lost")
+CODEX_CTL_ACTIONS = ("steer", "queue", "interrupt", "answer", "approve")   # 白名单；绝不调用 wait/start/resume/stop/ps/show…
+CODEX_CTL_BY = "用户"
+CODEX_CTL_TIMEOUT = 30
+CODEX_CTL_OUT = 2000
+CODEX_MSG_MAX = 20000
+CODEX_QID_RE = re.compile(r"Q[0-9]{1,6}\Z")
+CODEX_AID_RE = re.compile(r"A[0-9]{1,6}\Z")                      # 审批请求编号（通用版 codexd，§17.8）
+CODEX_DECISION_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}\Z")  # accept / acceptForSession / decline / cancel …
+# 调 codexctl 时从环境里去掉的变量：CLAUDECODE 与所有 CLAUDE_CODE_ 开头的（通用版 codexctl 见到它们就拒绝 approve，
+# 也不该把 Claude 的会话 id 带给用户自己的操作，§17.0）
+CODEX_CTL_ENV_DROP = ("CLAUDECODE",)
+CODEX_CTL_ENV_DROP_PREFIX = ("CLAUDE_CODE_",)
+CODEX_STATE_KEYS = ("task_id", "status", "round", "thread_id", "turn_id", "model", "effort", "profile", "plan_only",
+                    "workdir", "current", "last_progress", "tokens", "error", "waiting_job", "outcome", "summary",
+                    "files_modified", "pending_questions", "started_at", "updated_at", "last_event_at",
+                    "heartbeat_at", "driver_host", "driver_slurm_job", "exit_code", "model_provider",
+                    "channel_profile", "consecutive_failures", "prev_status", "driver_exited_at",
+                    "pending_approvals", "sandbox", "approval_policy", "approvals_reviewer",
+                    "effective_sandbox", "effective_network_access", "effective_approval_policy",
+                    "effective_approvals_reviewer")
+CODEX_FAKE_TASK = "fake_codex_demo"
+_codex_ctl_sem = threading.BoundedSemaphore(2)
+
+
+def codexd_home():
+    """CODEXD_HOME（必须是绝对路径），否则 ~/.codexd。"""
+    h = os.environ.get("CODEXD_HOME") or ""
+    if h.startswith("/") and "\x00" not in h:
+        return os.path.normpath(h)
+    return os.path.join(home_dir(), ".codexd")
+
+
+def _codex_under(p, root):
+    root = root.rstrip("/")
+    return p == root or p.startswith(root + "/")
+
+
+def codex_dir_ok(td, home=None, chome=None):
+    """登记表里的任务目录能不能读：绝对路径、规范形式（不含 . / ..）、不在 <CODEXD_HOME>/homes 与 ~/.codex 下。"""
+    if not isinstance(td, str) or not td.startswith("/") or len(td) > 4096 or "\x00" in td or "\n" in td:
+        return False
+    if os.path.normpath(td) != td or td == "/":
+        return False
+    parts = td.split("/")
+    if ".." in parts or "." in parts or ".codex" in parts:
+        return False
+    home = home or home_dir()
+    chome = chome or codexd_home()
+    if _codex_under(td, os.path.join(chome, "homes")) or _codex_under(td, os.path.join(home, ".codex")):
+        return False
+    return True
+
+
+def codex_run_file(td, name):
+    """<任务目录>/run/<name>（name 只能是 feed.jsonl / state.json）；run 必须是真实目录（不跟随软链接）。"""
+    if name not in ("feed.jsonl", "state.json"):
+        return None
+    run = td + "/run"
+    try:
+        st = os.lstat(run)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return run + "/" + name
+
+
+def codex_lstat(path):
+    """(ino, size, mtime_ns, mtime)；不存在 / 软链接 / 不是普通文件 → None。"""
+    if not path:
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_mtime
+
+
+def _codex_str(v, n):
+    return v[:n] if isinstance(v, str) else None
+
+
+def codex_parse_registry(data):
+    """registry.jsonl 的内容 → {task_dir: {"task_id","task_dir","claude_session_ids"}}（同一 task_dir 以最后一行为准）。"""
+    out = {}
+    for line in data.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line.decode("utf-8", "replace"))
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(e, dict):
+            continue
+        td = e.get("task_dir")
+        if not isinstance(td, str) or not td.startswith("/") or len(td) > 4096:
+            continue
+        ids = e.get("claude_session_ids")
+        ids = [x for x in ids if isinstance(x, str) and UUID_RE.match(x)][:100] if isinstance(ids, list) else []
+        tid = _codex_str(e.get("task_id"), 200) or os.path.basename(td)
+        out.pop(td, None)   # 保持"最后登记"的顺序
+        out[td] = {"task_id": tid, "task_dir": td, "claude_session_ids": ids}
+    return out
+
+
+def codex_read_registry(path):
+    """读登记表 → (sig, entries)。不存在 / 不是普通文件 → (None, {})；
+    读失败（NFS 抖动：ESTALE、超时、EINTR…，或读到的全是坏行）→ (None, None)，调用方保留上一份。
+    超过 8 MB 只读最后 8 MB（从下一行开始）。"""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, {}
+    except OSError:
+        return None, None
+    if not stat.S_ISREG(st.st_mode):
+        return None, {}
+    sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+    off = max(0, st.st_size - CODEX_REG_MAX)
+    r = read_nofollow(path, max(0, off - 1), CODEX_REG_MAX + 1)
+    if r is None:
+        return None, None
+    data = r[1]
+    if off > 0:
+        nl = data.find(b"\n")
+        data = data[nl + 1:] if nl >= 0 else b""
+    reg = codex_parse_registry(data)
+    if not reg and data.strip():
+        return None, None    # 有内容却一条都解析不出来：多半读到了写了一半的东西，下次再读
+    return sig, reg
+
+
+def codex_expand(p, home):
+    if not isinstance(p, str):
+        return None
+    if p == "~":
+        return home
+    if p.startswith("~/"):
+        return home.rstrip("/") + p[1:]
+    if p.startswith("~"):
+        return None    # ~user：放弃
+    return p
+
+
+def codex_by_id(reg):
+    by_id = {}
+    for td, e in reg.items():
+        by_id.setdefault(e["task_id"], []).append(td)
+    return by_id
+
+
+def codex_resolve_hint(task, cwd, reg, by_id, home):
+    """一条「任务提示」（transcript 里 codexctl <子命令> <任务> 的 <任务> 原文 + 解析用的 cwd）→ 登记表里的任务目录集合（至多一个）。
+    先按路径解析（相对路径按 cwd）：命中登记表就只用它。没命中且 <任务> 是个名字时才按 task_id 找：
+    task_id 常与目录名相同、不同项目里容易重名——对应多个目录时放弃，除非其中正好只有一个在 cwd 下。"""
+    if not isinstance(task, str) or not task or len(task) > 1024 or "\x00" in task:
+        return set()
+    c = codex_expand(cwd, home) if isinstance(cwd, str) else None
+    c = os.path.normpath(c) if c and c.startswith("/") else None
+    p = codex_expand(task, home)
+    if p is not None and not p.startswith("/"):
+        p = c.rstrip("/") + "/" + p if c else None
+    if p is not None:
+        p = os.path.normpath(p)
+        if p in reg:
+            return {p}
+        try:
+            rp = os.path.realpath(p)    # 登记表里是 realpath（codexctl 解析任务目录时用 realpath）
+        except (OSError, ValueError):
+            rp = None
+        if rp in reg:
+            return {rp}
+    if "/" in task or task in (".", "..") or task.startswith("~"):
+        return set()
+    tds = by_id.get(task) or []
+    if len(tds) == 1:
+        return {tds[0]}
+    if c and len(tds) > 1:
+        under = [td for td in tds if _codex_under(td, c)]
+        if len(under) == 1:
+            return {under[0]}
+    return set()
+
+
+def _codex_clip(v, limit, flag, depth=0):
+    if isinstance(v, str):
+        if len(v) > limit:
+            flag[0] = True
+            return v[:limit]
+        return v
+    if depth > 6:
+        flag[0] = True
+        return None
+    if isinstance(v, list):
+        if len(v) > 200:
+            flag[0] = True
+        return [_codex_clip(x, limit, flag, depth + 1) for x in v[:200]]
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            if len(out) >= 100:
+                flag[0] = True
+                break
+            if not isinstance(k, str):
+                continue
+            out[k[:100]] = _codex_clip(x, CODEX_DIFF_MAX if k == "diff" else limit, flag, depth + 1)
+        return out
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    return None
+
+
+def codex_record(line):
+    """feed.jsonl 的一行 → 裁剪后的记录（§17.3）；不是 JSON 对象返回 None。"""
+    try:
+        d = json.loads(line.decode("utf-8", "replace") if isinstance(line, bytes) else line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    flag = [False]
+    out = {}
+    for k, v in d.items():
+        if not isinstance(k, str) or len(out) >= 40:
+            continue
+        if k == "text":
+            out["text"] = _codex_clip(v, CODEX_TEXT_MAX, flag) if isinstance(v, str) else ("" if v is None else str(v)[:CODEX_TEXT_MAX])
+        elif k == "extra":
+            out["extra"] = _codex_clip(v, CODEX_EXTRA_STR, flag) if isinstance(v, dict) else {}
+        else:
+            out[k[:100]] = _codex_clip(v, CODEX_EXTRA_STR, flag)
+    if flag[0]:
+        out["clipped"] = True
+    if _json_len(out) > CODEX_REC_MAX:
+        small = {k: out.get(k) for k in ("actor", "kind", "seq", "ts", "round", "turn_id", "thread_id", "task")
+                 if isinstance(out.get(k), (str, int, float)) and not isinstance(out.get(k), bool)}
+        txt = out.get("text")
+        small["text"] = txt[:2000] if isinstance(txt, str) else ""
+        small["extra"] = {}
+        small["clipped"] = True
+        out = small
+    return out
+
+
+def codex_clean_state(d):
+    """state.json → 只转发界面要用的字段（字符串截断、列表限长）；subthreads 只给个数。"""
+    if not isinstance(d, dict):
+        return None
+    flag = [False]
+    out = {}
+    for k in CODEX_STATE_KEYS:
+        if k in d:
+            out[k] = _codex_clip(d[k], CODEX_EXTRA_STR, flag)
+    sub = d.get("subthreads")
+    out["subthreads"] = len(sub) if isinstance(sub, list) else None
+    return out
+
+
+def codex_parse_lines(lines, last_seq=None):
+    """完整行 → (记录, 最后的 seq)；seq 不增的（重复）丢掉。"""
+    out = []
+    for line in lines:
+        if not line.strip():
+            continue
+        rec = codex_record(line)
+        if rec is None:
+            continue
+        seq = rec.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            if last_seq is not None and seq <= last_seq:
+                continue
+            last_seq = seq
+        out.append(rec)
+    return out, last_seq
+
+
+class CxFile(object):
+    """一个任务目录的读取状态。多个会话关联同一个任务时共享：文件只读一遍，再分别发事件。"""
+
+    def __init__(self, td):
+        self.task_dir = td
+        self.ino = None
+        self.offset = 0
+        self.buf = b""
+        self.fsig = None
+        self.skip_partial = False
+        self.ssig = None
+        self.state = None
+        self.truncated_head = False
+        self.last_seq = None
+        self.loaded = False        # 读过第一次了（之后新加入的会话要单独补读末尾）
+        self.next_due = 0.0
+        self.last_change = None    # 最近一次有新内容的时间；第一次 stat 时取文件的 mtime
+
+
+class CxView(object):
+    """某个会话眼里的一个任务：关联信息与「发到哪了」。"""
+
+    def __init__(self, td):
+        self.task_dir = td
+        self.task_id = None
+        self.matched = []
+        self.by_session = False
+        self.sent = False
+        self.sent_assoc = None
+        self.missing = 0           # 连续几轮关联时不在了（到 3 轮或 5 秒才真的移除）
+        self.missing_since = None
+
+
+class CxSess(object):
+    def __init__(self, sid):
+        self.sid = sid
+        self.hints = []          # [(task, cwd)]
+        self.ids = frozenset()   # 该 app 会话用过的 claude session id
+        self.tasks = {}          # task_dir -> CxView
+        self.dirty = True
+        self.reg_ver = -1
+        self.next_assoc = 0.0
+        self.fake = None
+        self.fake_file = None
+
+
+class CodexWatcher(object):
+    """所有会话的 Codex 任务跟踪（一个后台线程，每秒一轮）。home / chome 可注入（测试）。"""
+
+    def __init__(self, home=None, chome=None, fake=None, tick=CODEX_TICK, autostart=True):
+        self.autostart = autostart   # False：不起后台线程（测试里手动调 tick）
+        self.home = home
+        self.chome = chome
+        self.fake = FAKE if fake is None else fake
+        self.tick_s = tick
+        self.lock = threading.Lock()
+        self.sess = {}
+        self.files = {}              # task_dir -> CxFile（各会话共享）
+        self.wake = threading.Event()
+        self.stopping = False
+        self.thread = None
+        self.reg_sig = None
+        self.reg = {}
+        self.by_id = {}
+        self.reg_ver = 0
+        self.next_reg = 0.0
+        self.resolve_cache = {}
+        # codexctl 找不找得到：只在本线程里查（which / stat 可能卡在 NFS 上，不能在 agent 主循环里做）；首次未知当 false
+        self.ctl_ok = bool(self.fake)
+        self.next_ctl = 0.0
+
+    def _home(self):
+        return self.home or home_dir()
+
+    def _chome(self):
+        return self.chome or codexd_home()
+
+    def reg_path(self):
+        return os.path.join(self._chome(), "registry.jsonl")
+
+    def set(self, sid, on, hints=(), ids=()):
+        with self.lock:
+            if not on:
+                self.sess.pop(sid, None)
+            else:
+                cs = self.sess.get(sid)
+                if cs is None:
+                    cs = self.sess[sid] = CxSess(sid)
+                cs.hints = list(hints)[:CODEX_MAX_HINTS]
+                cs.ids = frozenset(list(ids)[:CODEX_MAX_IDS])
+                cs.dirty = True
+                for v in cs.tasks.values():
+                    v.sent_assoc = None   # 本机重推过：每个任务再报一次（不带记录），本机据此知道还在跟
+                if self.fake and cs.fake is None and os.environ.get("CCR_FAKE_CODEX", "1") != "0":
+                    cs.fake = _fake_codex_cls()(sid, self._home())
+            if self.thread is None and not self.stopping and self.autostart:
+                self.thread = threading.Thread(target=self.run, name="ccr-codex")
+                self.thread.daemon = True
+                self.thread.start()
+        self.wake.set()
+
+    def poke(self, sid, td):
+        with self.lock:
+            f = self.files.get(td)
+            if f is not None:
+                f.next_due = 0.0
+        self.wake.set()
+
+    def tracked(self, sid, td):
+        with self.lock:
+            cs = self.sess.get(sid)
+            v = cs.tasks.get(td) if cs else None
+            return v is not None and v.missing == 0
+
+    def still_wanted(self, sid, td, reg):
+        """codex_ctl 的就地复核：按**刚读的**登记表重新解析这个会话的提示 / session id，td 仍归它。"""
+        with self.lock:
+            cs = self.sess.get(sid)
+            if cs is None:
+                return False
+            hints, ids = list(cs.hints), cs.ids
+        e = reg.get(td)
+        if e is None:
+            return False
+        if ids and ids.intersection(e["claude_session_ids"]):
+            return True
+        by_id = codex_by_id(reg)
+        home = self._home()
+        return any(td in codex_resolve_hint(task, cwd, reg, by_id, home) for task, cwd in hints)
+
+    def fake_for(self, sid):
+        with self.lock:
+            cs = self.sess.get(sid)
+            return cs.fake if cs else None
+
+    def stop(self):
+        self.stopping = True
+        self.wake.set()
+        if self.thread is not None:
+            self.thread.join(5)
+
+    def run(self):
+        while not self.stopping:
+            try:
+                self.tick()
+            except Exception as e:  # 线程不能死
+                sys.stderr.write("codex watch error: %r\n" % (e,))
+            self.wake.wait(self.tick_s)
+            self.wake.clear()
+
+    def can_ctl(self):
+        return bool(self.ctl_ok)
+
+    def refresh_ctl(self, now, force=False):
+        if self.fake or (not force and now < self.next_ctl):
+            return
+        self.next_ctl = now + 60.0
+        self.ctl_ok = codex_find_ctl(self._home()) is not None
+
+    def refresh_registry(self, force=False):
+        now = time.time()
+        if not force and now < self.next_reg:
+            return
+        self.next_reg = now + CODEX_REG_INTERVAL
+        path = self.reg_path()
+        sig = codex_lstat(path)
+        sig = sig[:3] if sig else None
+        if sig is not None and sig == self.reg_sig and not force:
+            return
+        sig2, reg = codex_read_registry(path)
+        if reg is None:
+            return    # 读失败：保留上一份，不重算关联（下一轮再试）
+        self.reg_sig = sig2
+        if reg != self.reg:
+            self.reg = reg
+            self.by_id = codex_by_id(reg)
+            self.resolve_cache = {}
+            self.reg_ver += 1
+
+    def tick(self):
+        with self.lock:
+            sessions = list(self.sess.values())
+            if not sessions:
+                self.files = {}
+        if not sessions:
+            return
+        now = time.time()
+        if self.fake:
+            for cs in sessions:
+                self.tick_fake(cs, now)
+            return
+        self.refresh_ctl(now)
+        self.refresh_registry()
+        for cs in sessions:
+            if cs.dirty or cs.reg_ver != self.reg_ver or now >= cs.next_assoc:
+                self.associate(cs, now)
+        subs = {}
+        for cs in sessions:
+            for td, v in list(cs.tasks.items()):
+                subs.setdefault(td, []).append((cs, v))
+        for td in list(self.files):
+            if td not in subs:
+                with self.lock:
+                    self.files.pop(td, None)
+        for td, views in subs.items():
+            with self.lock:
+                f = self.files.get(td)
+                if f is None:
+                    f = self.files[td] = CxFile(td)
+            self.poll_file(f, views, now)
+
+    # ---------------------------------------------------------- 关联（§17.2）
+    def resolve(self, task, cwd):
+        k = (task, cwd)
+        if k not in self.resolve_cache:
+            if len(self.resolve_cache) > 2000:
+                self.resolve_cache = {}
+            self.resolve_cache[k] = codex_resolve_hint(task, cwd, self.reg, self.by_id, self._home())
+        return self.resolve_cache[k]
+
+    def associate(self, cs, now):
+        with self.lock:
+            hints, ids = list(cs.hints), cs.ids
+            cs.dirty = False
+        cs.reg_ver = self.reg_ver
+        cs.next_assoc = now + CODEX_ASSOC_INTERVAL
+        want = {}
+        for task, cwd in hints:
+            for td in self.resolve(task, cwd):
+                want.setdefault(td, [[], False])[0].append([task, cwd])
+        if ids:
+            for td, e in self.reg.items():
+                if ids.intersection(e["claude_session_ids"]):
+                    want.setdefault(td, [[], False])[1] = True
+        home, chome = self._home(), self._chome()
+        cand = []
+        for td in want:
+            if not codex_dir_ok(td, home, chome):
+                continue
+            fs = codex_lstat(codex_run_file(td, "feed.jsonl"))
+            ss = codex_lstat(codex_run_file(td, "state.json"))
+            if fs is None and ss is None:
+                continue   # 不是 codexd 任务（或还没生成 run/ 文件）
+            cand.append((max(x[3] for x in (fs, ss) if x is not None), td))
+        cand.sort(reverse=True)
+        keep = [td for _, td in cand[:CODEX_MAX_TASKS]]
+        for td in list(cs.tasks):
+            if td in keep:
+                continue
+            v = cs.tasks[td]
+            v.missing += 1
+            if v.missing_since is None:
+                v.missing_since = now
+            # 一次不在不算（NFS 抖动、登记表正在重写）：连续 3 轮或 5 秒都不在才移除
+            if v.missing >= CODEX_MISS_ROUNDS or now - v.missing_since >= CODEX_MISS_SECS:
+                with self.lock:
+                    del cs.tasks[td]
+                emit({"ev": "codex", "sid": cs.sid, "task_dir": td, "removed": True})
+        for td in keep:
+            v = cs.tasks.get(td)
+            if v is None:
+                with self.lock:
+                    v = cs.tasks[td] = CxView(td)
+            v.missing, v.missing_since = 0, None
+            v.task_id = (self.reg.get(td) or {}).get("task_id") or os.path.basename(td)
+            v.matched = want[td][0][:20]
+            v.by_session = want[td][1]
+
+    # ---------------------------------------------------------- 增量读
+    def read_feed(self, t):
+        """→ (records, reset)。只读完整行；inode 变了或文件变短 → 从头读（reset）；第一次只读末尾 4 MB。"""
+        path = codex_run_file(t.task_dir, "feed.jsonl")
+        sig = codex_lstat(path)
+        if sig is None:
+            return [], False
+        ino, size = sig[0], sig[1]
+        reset = False
+        if t.ino is not None and (ino != t.ino or size < t.offset):
+            t.ino, t.offset, t.buf, t.fsig, t.last_seq = None, 0, b"", None, None
+            reset = True
+        if t.ino is None:
+            t.ino = ino
+            t.truncated_head = size > CODEX_FEED_TAIL
+            t.offset = size - CODEX_FEED_TAIL if t.truncated_head else 0
+            t.skip_partial = t.truncated_head
+        if sig[:3] == t.fsig:
+            return [], reset
+        start = t.offset - 1 if t.skip_partial else t.offset
+        r = read_nofollow(path, start, CODEX_FEED_READ + (1 if t.skip_partial else 0))
+        if r is None:
+            return [], reset
+        data = r[1]
+        if t.skip_partial:
+            # 从前一个字节读起：它是换行 = 这里正好是行首；否则丢掉第一个换行之前的半行
+            nl = data.find(b"\n")
+            if nl < 0:
+                t.offset = start + len(data)
+                return [], reset
+            data = data[nl + 1:]
+            t.offset = start + nl + 1 + len(data)
+            t.skip_partial = False
+        else:
+            t.offset += len(data)
+        buf = t.buf + data
+        cut = buf.rfind(b"\n")
+        if cut < 0:
+            t.buf = buf if len(buf) <= 64 * 1024 * 1024 else b""
+            lines = []
+        else:
+            lines = buf[:cut].split(b"\n")
+            t.buf = buf[cut + 1:]
+        if t.offset >= r[0]:
+            t.fsig = sig[:3]   # 读完了才记签名（没读完下次继续）
+        out, t.last_seq = codex_parse_lines(lines, t.last_seq)
+        return out, reset
+
+    def read_tail(self, f):
+        """给后加入的会话补读：共享读取位置（已消化的完整行）之前的最后 4 MB → (records, truncated_head)。"""
+        end = f.offset - len(f.buf)
+        if f.ino is None or end <= 0:
+            return [], f.truncated_head
+        path = codex_run_file(f.task_dir, "feed.jsonl")
+        sig = codex_lstat(path)
+        if sig is None or sig[0] != f.ino:
+            return [], f.truncated_head
+        start = max(0, end - CODEX_FEED_TAIL)
+        r = read_nofollow(path, max(0, start - 1), end - max(0, start - 1))
+        if r is None:
+            return [], f.truncated_head
+        data = r[1]
+        if start > 0:
+            nl = data.find(b"\n")
+            data = data[nl + 1:] if nl >= 0 else b""
+        lines = data.split(b"\n")
+        if data and not data.endswith(b"\n"):
+            lines = lines[:-1]
+        out, _ = codex_parse_lines(lines)
+        return out, start > 0 or f.truncated_head
+
+    def read_state(self, t):
+        """state.json 变了（签名）才重读；返回是否变化。"""
+        path = codex_run_file(t.task_dir, "state.json")
+        sig = codex_lstat(path)
+        if sig is None or sig[:3] == t.ssig:
+            return False
+        if sig[1] > CODEX_STATE_MAX:
+            t.ssig = sig[:3]
+            return False
+        r = read_nofollow(path, 0, CODEX_STATE_MAX + 1)
+        if r is None or len(r[1]) > CODEX_STATE_MAX:
+            return False
+        try:
+            st = codex_clean_state(json.loads(r[1].decode("utf-8", "replace")))
+        except (ValueError, RecursionError):
+            return False   # 可能正在写（驱动是原子写，一般不会）：下次再读
+        t.ssig = sig[:3]
+        if st is None or st == t.state:
+            return False
+        t.state = st
+        return True
+
+    def poll_file(self, f, views, now):
+        """到点了就读一次（共享），再按各会话的进度发事件；后加入的会话单独补读末尾。"""
+        polled = now >= f.next_due
+        records, fresh, state_changed = [], False, False
+        if polled:
+            if f.last_change is None:
+                ms = [x[3] for x in (codex_lstat(codex_run_file(f.task_dir, n)) for n in ("feed.jsonl", "state.json"))
+                      if x is not None]
+                f.last_change = max(ms) if ms else now
+            first = not f.loaded
+            try:
+                records, reset = self.read_feed(f)
+                state_changed = self.read_state(f)
+            except OSError:
+                records, reset, state_changed = [], False, False
+            f.loaded = True
+            fresh = first or reset
+            if (records or state_changed) and not first:   # 第一次读到的是旧内容，不算「有变化」
+                f.last_change = now
+            status = (f.state or {}).get("status")
+            quiet = status in CODEX_ENDED and now - f.last_change > CODEX_QUIET
+            f.next_due = now + (CODEX_SLOW if quiet else self.tick_s)
+        for cs, v in views:
+            if fresh:
+                self.send(cs, v, f, records, state_changed, True, f.truncated_head)
+            elif not v.sent:
+                if not f.loaded:
+                    continue
+                tail, th = self.read_tail(f)
+                self.send(cs, v, f, tail, True, True, th)
+            else:
+                self.send(cs, v, f, records, state_changed, False, f.truncated_head)
+
+    def send(self, cs, v, f, records, state_changed, reset, truncated_head):
+        assoc = (tuple(tuple(x) for x in v.matched), v.by_session, self.can_ctl())
+        if not records and not state_changed and not reset and assoc == v.sent_assoc:
+            return
+        base = {"ev": "codex", "sid": cs.sid, "task_dir": v.task_dir, "task_id": v.task_id,
+                "matched": [list(x) for x in assoc[0]], "by_session": assoc[1], "can_ctl": assoc[2]}
+        batches = []
+        cur, size = [], 0
+        for r in records:
+            n = _json_len(r)
+            if cur and (len(cur) >= CODEX_BATCH or size + n > CODEX_BATCH_BYTES):
+                batches.append(cur)
+                cur, size = [], 0
+            cur.append(r)
+            size += n
+        if cur or not batches:
+            batches.append(cur)
+        last = len(batches) - 1
+        for i, b in enumerate(batches):
+            ev = dict(base, records=b, reset=bool(reset and i == 0), truncated_head=bool(truncated_head),
+                      state=f.state if i == 0 and (state_changed or reset) else None)
+            if reset:
+                ev["load"] = True      # 首次加载 / 从头重读的这一批（本机只把末尾几十条推给前端）
+            if i < last:
+                ev["partial"] = True   # 后面还有同一次读到的
+            emit(ev)
+            if i < last:
+                time.sleep(0)          # 分批之间让出（别让大批数据长时间占着输出，推迟抓屏 / 发键的响应）
+        v.sent = True
+        v.sent_assoc = assoc
+
+    # ---------------------------------------------------------- fake（§17.3 末尾）
+    def tick_fake(self, cs, now):
+        fk = cs.fake
+        if fk is None:
+            return
+        v = cs.tasks.get(fk.task_dir)
+        if v is None:
+            v = cs.tasks[fk.task_dir] = CxView(fk.task_dir)
+            v.task_id = CODEX_FAKE_TASK
+            cs.fake_file = CxFile(fk.task_dir)
+        with self.lock:
+            hints = list(cs.hints)
+        v.matched = [[a, b] for a, b in hints if a == CODEX_FAKE_TASK or a == fk.task_dir][:20]
+        records, st = fk.tick(now)
+        f = cs.fake_file
+        if st is not None:
+            f.state = st
+        self.send(cs, v, f, records, st is not None, not v.sent, False)
+
+
+def codex_find_ctl(home=None):
+    """找用户自己的 codexctl（§17.0 / §17.8），都必须按目标判断是可执行的普通文件：
+    1. ~/.codexd/bin/codexctl（通用版：指向 ~/.codexd/app/<版本>/codexctl 的软链接；本机 agent 的 PATH 被重置为系统默认，
+       所以必须显式查）；2. agent 的 PATH 里的 codexctl（服务器上是 ~/.local/bin/codexctl → 原版）；
+    3. ~/slurm_jobs/codexd/codexctl（原版）。"""
+    h = home or home_dir()
+    cands = [os.path.join(h, ".codexd", "bin", "codexctl")]
+    w = shutil.which("codexctl")
+    if w:
+        cands.append(w)
+    cands.append(os.path.join(h, "slurm_jobs", "codexd", "codexctl"))
+    for c in cands:
+        try:
+            st = os.stat(c)    # 软链接：按目标判断
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and os.access(c, os.X_OK):
+            return os.path.abspath(c)
+    return None
+
+
+def codex_ctl_env(environ=None):
+    """调 codexctl 用的环境：去掉 CLAUDECODE 与所有 CLAUDE_CODE_ 开头的变量（§17.0；通用版 codexctl 见到它们拒绝 approve）。"""
+    src = os.environ if environ is None else environ
+    return {k: v for k, v in src.items()
+            if k not in CODEX_CTL_ENV_DROP and not k.startswith(CODEX_CTL_ENV_DROP_PREFIX)}
+
+
+def codex_msg_arg(text):
+    """codexctl 把以 @ 开头的消息当文件路径、以 - 开头的会被当成选项：前面补一个空格。"""
+    return " " + text if text[:1] in ("@", "-") else text
+
+
+def codex_ctl_argv(exe, action, task_dir, text=None, qid=None, aid=None, decision=None):
+    """[codexctl, <action>, --by, 用户, <task_dir>, (Q<n> | A<n> <decision>), (消息)]；action 必须在白名单。"""
+    if action not in CODEX_CTL_ACTIONS:
+        raise OpError("不允许的 codexctl 操作")
+    argv = [exe, action, "--by", CODEX_CTL_BY, task_dir]
+    if action == "approve":
+        if not (isinstance(aid, str) and CODEX_AID_RE.match(aid)
+                and isinstance(decision, str) and CODEX_DECISION_RE.match(decision)):
+            raise OpError("审批参数不合法")
+        return argv + [aid, decision]
+    if action == "answer":
+        argv.append(qid)
+    if text:
+        argv.append(codex_msg_arg(text))
+    return argv
+
+
+def codex_ctl_params(p):
+    """校验 codex_ctl 的参数 → (task_dir, action, text|None, qid|None, aid|None, decision|None)；不合法抛 OpError。"""
+    td = p.get("task_dir")
+    action = p.get("action")
+    text = p.get("text")
+    qid = p.get("qid")
+    if action not in CODEX_CTL_ACTIONS:
+        raise OpError("不允许的 codexctl 操作（只能是 steer / queue / interrupt / answer / approve）")
+    if not isinstance(td, str) or not td.startswith("/") or len(td) > 4096 or "\x00" in td:
+        raise OpError("任务目录不合法")
+    if action == "approve":
+        aid, decision = p.get("aid"), p.get("decision")
+        if not isinstance(aid, str) or not CODEX_AID_RE.match(aid):
+            raise OpError("审批编号不合法（应为 A<n>）")
+        if not isinstance(decision, str) or not CODEX_DECISION_RE.match(decision):
+            raise OpError("审批决定不合法")
+        return td, action, None, None, aid, decision
+    if text is not None and not isinstance(text, str):
+        raise OpError("text 必须是字符串")
+    if text is not None and ("\x00" in text or len(text) > CODEX_MSG_MAX):
+        raise OpError("消息不合法（1–%d 字符，不能含 NUL）" % CODEX_MSG_MAX)
+    if text is not None and not text.strip():
+        text = None
+    if action in ("steer", "queue", "answer") and not text:
+        raise OpError("消息不能为空")
+    if action == "answer":
+        if not isinstance(qid, str) or not CODEX_QID_RE.match(qid):
+            raise OpError("问题编号不合法（应为 Q<n>）")
+    else:
+        qid = None
+    return td, action, text, qid, None, None
+
+
+def op_codex_watch(p):
+    """{sid, on, hints:[{task,cwd}], session_ids:[uuid]}：设置该会话要跟的 Codex 任务线索（覆盖式）。"""
+    sid = check_sid(p)
+    on = p.get("on", True)
+    if not isinstance(on, bool):
+        raise OpError("on 必须是布尔值")
+    hints = []
+    for h in p.get("hints") or []:
+        if len(hints) >= CODEX_MAX_HINTS:
+            break
+        if not isinstance(h, dict):
+            continue
+        task, cwd = h.get("task"), h.get("cwd")
+        if not isinstance(task, str) or not task or len(task) > 1024 or "\x00" in task or "\n" in task:
+            continue
+        if cwd is not None and (not isinstance(cwd, str) or len(cwd) > 4096 or "\x00" in cwd or "\n" in cwd):
+            cwd = None
+        hints.append((task, cwd))
+    ids = [x for x in (p.get("session_ids") or []) if isinstance(x, str) and UUID_RE.match(x)][:CODEX_MAX_IDS]
+    CODEX.set(sid, on, hints, ids)
+    # 只用后台线程缓存的结果（which / stat 可能卡在 NFS 上）；首次未知当 false，查到后随任务事件更新
+    return {"can_ctl": CODEX.can_ctl() if on else False}
+
+
+def op_codex_ctl(p):
+    """用户在 Codex 面板里点「插话 / 排队 / 打断 / 回答 / 审批」→ 就地复核后执行 codexctl（§17.0 / §17.8）。
+    返回 {rc, stdout, stderr}；策略拒绝回 {status, reason}（本地据此给 HTTP 状态）。"""
+    sid = check_sid(p)
+    td, action, text, qid, aid, decision = codex_ctl_params(p)
+    if CODEX.fake:
+        fk = CODEX.fake_for(sid)
+        if fk is None or td != fk.task_dir:
+            return {"status": 404, "reason": "这个会话没有关联这个 Codex 任务"}
+        res = fk.ctl(action, text, qid) if action != "approve" else fk.approve(aid, decision)
+        CODEX.wake.set()
+        return res
+    if not CODEX.tracked(sid, td):
+        return {"status": 404, "reason": "这个会话没有关联这个 Codex 任务"}
+    _sig, reg = codex_read_registry(CODEX.reg_path())     # 就地复核：任务仍在登记表里、仍按关联规则归这个会话
+    if reg is None:
+        return {"status": 503, "reason": "暂时读不到 codexd 登记表，请稍后重试"}
+    if (td not in reg or not codex_dir_ok(td, CODEX._home(), CODEX._chome())
+            or not CODEX.still_wanted(sid, td, reg)):
+        return {"status": 404, "reason": "任务已不在 codexd 登记表里，或已不再与这个会话关联"}
+    if action == "answer":
+        # 就地复核仍待答：run/answers/Q<n>.json 不存在（只 lstat，不读；原版 codexd 用这个文件）。
+        # approve 不做文件预检（§17.8）：通用版 codexd 的决定文件位置不在任务的 run/ 里（防 Codex 在沙箱里伪造批准），
+        # 已决定 / 已失效只靠 codexctl 自己拒绝（退出码 3 → 409）。
+        try:
+            os.lstat(td + "/run/answers/" + qid + ".json")
+            return {"status": 409, "reason": "%s 已经回答过" % qid}
+        except OSError:
+            pass
+    exe = codex_find_ctl(CODEX._home())
+    if exe is None:
+        return {"status": 503, "reason": "没找到 codexctl，只能查看"}
+    argv = codex_ctl_argv(exe, action, td, text, qid, aid, decision)
+    env = codex_ctl_env()
+    try:
+        # 自己一个进程组：超时后连同孙进程一起杀掉（否则拿着管道的孙进程会让 communicate 一直等）
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=env, cwd=CODEX._home(), start_new_session=True)
+    except OSError as e:
+        return {"status": 503, "reason": "无法运行 codexctl：%s" % (e.strerror or e)}
+    try:
+        out, err = proc.communicate(timeout=CODEX_CTL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for fp in (proc.stdout, proc.stderr):
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(1)
+            except subprocess.TimeoutExpired:
+                pass
+        CODEX.poke(sid, td)
+        return {"status": 504, "reason": "codexctl 超时（%d 秒），消息可能已经投放，请看任务面板" % CODEX_CTL_TIMEOUT}
+    CODEX.poke(sid, td)
+    return {"rc": proc.returncode, "stdout": out.decode("utf-8", "replace")[:CODEX_CTL_OUT],
+            "stderr": err.decode("utf-8", "replace")[:CODEX_CTL_OUT]}
+
+
+_FAKE_CODEX = []
+
+
+def _fake_codex_cls():
+    """FakeCodex 在 ccr/fake_codex.py（fake 专用，不随 agent 源码发到服务器）；fake 模式下 agent 按文件路径运行，有 __file__。"""
+    if not _FAKE_CODEX:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_codex.py")
+        spec = importlib.util.spec_from_file_location("ccr_fake_codex", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _FAKE_CODEX.append(mod.FakeCodex)
+    return _FAKE_CODEX[0]
+
+
+CODEX = None
+
+
 # ------------------------------------------------------------------ 服务器文件预览（只读，规则见 SPEC §2 file_stat / file_read）
 FILE_DENY = ("/dev", "/proc", "/sys", "/private/var/db", "/var/db", "/private/var/root", "/var/root",
              "/Library/Keychains", "/System/Library/Keychains")
@@ -2198,12 +3140,13 @@ OPS = {
     "hello": op_hello, "ping": lambda p: {}, "list": op_list, "start": op_start, "paste": op_paste,
     "keys": op_keys, "capture": op_capture, "watch": op_watch, "kill": op_kill,
     "stop_keeper": op_stop_keeper, "blob": op_blob, "file_stat": op_file_stat, "file_read": op_file_read,
+    "codex_watch": op_codex_watch, "codex_ctl": op_codex_ctl,
 }
 
 
 # 慢操作（blob：读 NFS 上的大行 + 回传可能数 MB 的 base64）放到独立线程，信号量限制并发；
 # 主循环继续处理 ping/keys/capture…。响应仍经 emit（同一把输出锁，保证每行完整写出）。
-ASYNC_OPS = frozenset(("blob",)) | FILE_OPS
+ASYNC_OPS = frozenset(("blob", "codex_ctl")) | FILE_OPS
 _async_sem = threading.BoundedSemaphore(MAX_BLOB_WORKERS)
 _file_sem = threading.BoundedSemaphore(MAX_BLOB_WORKERS)   # 文件预览/下载另用一组，不挤占图片
 _async_lock = threading.Lock()
@@ -2224,7 +3167,8 @@ def respond(rid, fn, req):
 
 
 def _run_async(rid, fn, req):
-    sem = _file_sem if req.get("op") in FILE_OPS else _async_sem
+    op = req.get("op")
+    sem = _file_sem if op in FILE_OPS else (_codex_ctl_sem if op == "codex_ctl" else _async_sem)
     try:
         with sem:
             respond(rid, fn, req)
@@ -2272,8 +3216,9 @@ WATCHER = None
 
 
 def main():
-    global WATCHER
+    global WATCHER, CODEX
     WATCHER = Watcher()
+    CODEX = CodexWatcher()
     fd = sys.stdin.fileno()
     buf = b""
     last = time.time()
@@ -2304,6 +3249,7 @@ def main():
         pass
     finally:
         WATCHER.stop()
+        CODEX.stop()
 
 
 if __name__ == "__main__":

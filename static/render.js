@@ -4,6 +4,7 @@
 //   applyTranscript(s, entries, reset) —— 渲染 transcript 条目（按 uuid 去重；reset=true 时整体重建）
 //   applyScreen(s, st, text)      —— 最新屏幕帧：实时草稿 + 对话框卡片
 //   applySubagent(s, d)           —— 子代理摘要/条目（kind=subagent）；托盘与抽屉见 subagents.js
+//   applyCodex(s, d)              —— Codex 任务摘要/记录（kind=codex，§17）；任务卡 / 托盘 / 面板见 codex.js（经 setBashDecorator 挂到 Bash 卡上）
 //   mountSession(session, host)   —— 为会话创建消息视图（增量 DOM，rAF 合批）
 // 数据来源只有两类：Claude Code 自己写的 transcript（只读）与 tmux 屏幕解析结果。
 // 所有内容只作为文本或经 markdown.js 受控渲染；对话框卡片的按钮只在用户点击时调用 actions（红线 §0.5）。
@@ -14,12 +15,16 @@ import { toolInfo, renderToolInput, renderToolResult, toolCategory } from './too
 // 可视化（§10）：图片引用/灯箱、文件 chip、本轮改动卡片、工具组摘要
 import { chatImage, viewedImagesRow } from './blobimg.js';
 import { fileChip, bashPaths, textPaths, localhostUrls, urlPreviewButton, markdownCtx } from './filelinks.js';
+import { noteCwd } from './pathfind.js';
 import { collectTurn, renderTurnSummary } from './turnfiles.js';
 import { groupSummary, noteToolAdded } from './toolgroups.js';
 import { exitNoticeText } from './exitnotice.js';
 import { hasAnsi, stripAnsi, ansiPre, isContextCommand, parseContextOutput, contextCard } from './ctxcard.js';
 import { userBody } from './quote.js';   // 用户消息开头的引用（> …）显示成内嵌卡片
+import { normalizeUserText, pasteLabel } from './pasted.js';   // CLI 2.1.336 的 <pasted_content> 粘贴块（SPEC §7「粘贴的内容」）
+import { isBgNote, bgNoteLine, bgToolStatus } from './bgtask.js';   // 后台命令（Bash run_in_background）的结束通知，不是子代理
 import { amendControls, amendTag, rejectNote } from './amend.js';   // 权限卡片「附说明…」（Tab to amend）与说明气泡
+import { applyCodexEvent, anchorIndex } from './codexdata.js';   // Codex 任务（codexd，§17）：任务缓存与锚点（纯函数）
 
 const INITIAL_WINDOW = 300;   // 首次挂载时最多渲染的条目数
 const MORE_STEP = 200;
@@ -49,6 +54,7 @@ export function createState(opts = {}) {
     onModelList: opts.onModelList || null,
     onModelInfo: opts.onModelInfo || null,
     onSubagent: opts.onSubagent || null,
+    onCodex: opts.onCodex || null,   // Codex 任务（§17）：(s, res) res = codexdata.applyCodexEvent 的返回值
     onFlush: opts.onFlush || null,   // 条目写进 DOM / 补渲染之后（左侧 prompt 小格子据此重建，见 minimap.js）
     onRemoved: opts.onRemoved || null,   // 后端推来 app/removed（会话在别处被删除 / 被自动归档）：(sid, data) => 移除界面
     removed: new Set(),   // 本页已删除的 sid（sid 是随机的、不会复用）：之后到达的任何事件都不能把它"复活"
@@ -95,6 +101,9 @@ export function ensureSession(state, sid, meta) {
     // 子代理
     subagents: new Map(),       // agent_id -> {id, gen, summary, entries, base, total, serverBase, stale}
     subByTool: new Map(),       // Agent 工具调用 id -> agent_id
+    // Codex 任务（codexd，§17）：key -> {key, gen, summary, entries, base, gap, loaded}；锚点 tool_use_id -> [{key, action, agentId}]
+    codex: new Map(),
+    codexByTool: new Map(),
     sidechain: false,           // true = 子代理抽屉里的只读视图（条目本身带 isSidechain）
     parent: null,               // 子代理视图所属的会话
   };
@@ -137,6 +146,8 @@ export function applyToSession(s, env) {
       applyScreen(s, d.state, d.text, env.ts);
     } else if (env.kind === 'subagent' || d.type === 'subagent') {
       applySubagent(s, d);
+    } else if (env.kind === 'codex' || d.type === 'codex') {
+      applyCodex(s, d);
     } else if (env.kind === 'app') {
       applyApp(s, d, env.ts);
     }
@@ -158,6 +169,13 @@ export function releaseHold(s) {
 
 function addItem(s, kind, props) {
   const item = { kind, id: uid('i'), el: null, ...props };
+  if (kind === 'user') {
+    // 长粘贴（<pasted_content id=…>…</pasted_content …>）：text 存去掉标签的纯文字（历史 / 小格子 / 复制 / 查找 / 对账都按它），
+    // segs 留给气泡渲染成可折叠的「粘贴的内容」块
+    const n = normalizeUserText(item.text);
+    if (n) { item.text = n.text; item.segs = n.segs; }
+  }
+  if (s.entryCwd && item.cwd === undefined) item.cwd = s.entryCwd;   // 条目自己的 cwd：文件 chip 的相对路径按它解析（§10.3）
   s.items.push(item);
   return item;
 }
@@ -254,6 +272,37 @@ export function applySubagent(s, d) {
   }
   for (const it of s.items) if (it.kind === 'subnote' && (it.agentId === aid || (tid && it.toolUseId === tid))) markDirty(s, it);
   if (s.state.onSubagent) s.state.onSubagent(s, aid, added, reset);
+}
+
+// ====================== Codex 任务（codexd，§17） ======================
+// data = {type:'codex', key, gen, summary, entries, start, reset} 或 {key, removed:true}。锚点（summary.anchors）变了时
+// 让对应的 Bash 卡重画（任务卡挂在它下方）；子代理抽屉里的 Bash 卡由 codex.js 经 onCodex 通知抽屉重画。
+
+let bashDecorator = null;
+/** Bash 工具卡的装饰钩子（codex.js 注册）：fn(root, t) → 卡片下方要追加的节点或 null。回放页 / 测试不注册时什么都不做 */
+export function setBashDecorator(fn) { bashDecorator = typeof fn === 'function' ? fn : null; }
+
+export function applyCodex(s, d) {
+  const root = rootOf(s);
+  const res = applyCodexEvent(root.codex, d);
+  if (!res) return null;
+  if (res.anchorsChanged || res.removed) {
+    const old = root.codexByTool;
+    root.codexByTool = anchorIndex(root.codex);
+    for (const tid of new Set([...old.keys(), ...root.codexByTool.keys()])) markDirty(root, root.tools.get(tid));
+    scheduleFlush(root);
+  }
+  if (root.state.onCodex) root.state.onCodex(root, res);
+  return res;
+}
+
+/** 让某个工具卡重画（子代理抽屉的视图用） */
+export function refreshTool(s, toolId) {
+  const t = s && s.tools ? s.tools.get(toolId) : null;
+  if (!t) return false;
+  markDirty(s, t);
+  scheduleFlush(s);
+  return true;
 }
 
 /** 本地缓存的条目是否完整（否则打开抽屉时要 GET 补齐） */
@@ -485,6 +534,7 @@ export function applyTranscript(s, entries, reset, sessionId) {
       if (s.state.onSubagent) s.state.onSubagent(s, null, [], true);
     }
     s.dirty.clear();
+    s.cwdSeen = new Map();
     s.renderStart = 0;
     s.renderedTo = 0;
     s.needsReorder = true;
@@ -502,6 +552,9 @@ export function applyTranscript(s, entries, reset, sessionId) {
     }
     const ts = e.timestamp ? Date.parse(e.timestamp) / 1000 : null;
     if (typeof e.cwd === 'string' && e.cwd.startsWith('/') && !s.sidechain) s.absCwd = e.cwd;   // 相对路径按它解析
+    // 条目自己的 cwd（addItem 记到条目上）与出现过的 cwd（相对路径 chip 的候选位置，pathfind.js）
+    s.entryCwd = typeof e.cwd === 'string' && e.cwd.startsWith('/') ? e.cwd : null;
+    if (s.entryCwd) noteCwd(s.cwdSeen || (s.cwdSeen = new Map()), s.entryCwd);
     if (typeof e.version === 'string' && /^\d+\.\d+\.\d+/.test(e.version) && !s.sidechain) s.cliVersion = e.version;   // / 补全的内置命令表按它选
     try {
       if (e.type === 'assistant') { onAssistant(s, e, ts); assistantSeen = true; }
@@ -523,6 +576,7 @@ export function applyTranscript(s, entries, reset, sessionId) {
     // 空闲后到达的助手条目：草稿的使命已完成
     if (!(st && st.busy)) hideDraft(s);
   }
+  s.entryCwd = null;
   scheduleFlush(s);
   return s.items.length - before;
 }
@@ -574,6 +628,7 @@ function applyToolResult(s, b, e) {
   const t = s.tools.get(b.tool_use_id);
   if (!t) { if (b.tool_use_id) s.orphanResults.set(b.tool_use_id, { b, e }); return; }
   t.result = b.content;
+  if (typeof e.cwd === 'string' && e.cwd.startsWith('/')) t.resCwd = e.cwd;   // 工具结果条目的 cwd（命令里 cd 过时与调用时不同）
   t.isError = !!b.is_error;
   t.done = true;
   if (b.truncated || e.truncated) t.truncated = true;
@@ -710,6 +765,14 @@ function onQueuedPrompt(s, a, kind, ts, truncated) {
 /** 子代理结束通知：挂到对应 Agent 卡上（卡片状态/结果），并在时间线上留一条小系统行 */
 function addSubnote(s, note, ts) {
   const t = note.toolUseId ? s.tools.get(note.toolUseId) : null;
+  if (isBgNote(note, t)) {
+    // 后台命令（Bash run_in_background）结束：一行「后台命令已结束：描述（退出码 0）」，不当成子代理（没有结果、不能查看过程）
+    if (t) { t.bgNote = note; markDirty(s, t); }
+    const desc = t && t.input && t.input.description ? String(t.input.description) : '';
+    addItem(s, 'subnote', { note: { ...note, agentId: null }, bg: true, agentId: null, toolUseId: note.toolUseId, ts, expanded: false,
+      desc, lineText: bgNoteLine(note, desc).text });
+    return;
+  }
   if (t) { t.note = note; markDirty(s, t); }
   if (note.agentId && note.toolUseId && !rootOf(s).subByTool.has(note.toolUseId)) rootOf(s).subByTool.set(note.toolUseId, note.agentId);
   addItem(s, 'subnote', { note, agentId: note.agentId, toolUseId: note.toolUseId, ts, expanded: false,
@@ -1320,18 +1383,35 @@ function renderUser(s, item, el, cls) {
     const imgs = item.imageBlocks.map((b, k) => chatImage(s, b, { alt: '图片', name: '粘贴的图片 ' + (k + 1) }));
     bubble.appendChild(h('div', { class: 'user-imgs' }, imgs));
   }
-  if (item.text) bubble.appendChild(userBody(item.text));   // 没有开头引用时 = 原来的 .user-text
+  if (item.segs) bubble.appendChild(pastedBody(s, item));   // 带「粘贴的内容」块（CLI 2.1.336 的 <pasted_content>）
+  else if (item.text) bubble.appendChild(userBody(item.text));   // 没有开头引用时 = 原来的 .user-text
   if (item.truncated) bubble.appendChild(h('div', { class: 'tool-desc' }, '（内容过长，已截断）'));
   el.replaceChildren(bubble);
   const meta = msgMeta(item.text, item.ts, 'mm-user', false);   // 气泡左侧、底对齐
   if (meta) el.insertBefore(meta, bubble);
 }
 
+/** 用户气泡里的「粘贴的内容」块：默认折叠，头部写行数 / 字数；展开状态记在条目上（重新渲染不丢） */
+function pastedBody(s, item) {
+  const frag = document.createDocumentFragment();
+  if (!item.pasteOpen) item.pasteOpen = new Set();
+  item.segs.forEach((seg, k) => {
+    if (seg.type !== 'paste') { if (seg.text) frag.appendChild(userBody(seg.text)); return; }
+    const d = h('details', { class: 'paste-block' },
+      h('summary', null, icon('clip'), h('span', { class: 'paste-title' }, '粘贴的内容'), h('span', { class: 'paste-meta' }, pasteLabel(seg.text))),
+      h('div', { class: 'user-text paste-text' }, seg.text));
+    d.open = item.pasteOpen.has(k);
+    d.addEventListener('toggle', () => { if (d.open) item.pasteOpen.add(k); else item.pasteOpen.delete(k); });
+    frag.appendChild(d);
+  });
+  return frag;
+}
+
 function renderText(s, item, el, cls) {
   if (item.apiError) cls.push('api-error');
   el.className = cls.join(' ') + ' md';
   if (item.ts) el.title = fmtTime(item.ts);
-  const frag = renderMarkdown(item.text, markdownCtx(s));   // 行内代码/链接里的文件路径 → chip；localhost 链接可预览
+  const frag = renderMarkdown(item.text, markdownCtx(s, { cwds: [item.cwd] }));   // 行内代码/链接里的文件路径 → chip；localhost 链接可预览
   if (item.truncated) frag.appendChild(h('p', { class: 'tool-desc' }, '（内容过长，已截断）'));
   el.replaceChildren(frag);
   const meta = msgMeta(item.text, item.ts, 'mm-text', true);   // 只在一轮最后一段文字下方显示（CSS 决定）
@@ -1399,6 +1479,16 @@ function renderTool(s, t, el, cls) {
   let [st, stText] = toolStatus(t);
   const ag = AGENT_TOOLS.has(t.name) ? agentCardState(s, t) : null;
   if (ag && ag.st && !t.denied && !(t.done && t.isError)) [st, stText] = SA_CARD_ST[ag.st] || [st, stText];
+  if (t.name === 'Bash' && t.input && t.input.run_in_background === true && t.done && !t.isError && !t.denied) {
+    // 后台命令：工具结果只是「已在后台运行」；结束通知到了再写结束 / 失败（与时间线上的通知行一致）
+    if (t.bgNote) { const ln = bgToolStatus(t.bgNote); st = ln.tone === 'err' ? 'error' : 'done'; stText = ln.text; }
+    else stText = '已在后台运行';
+  }
+  let cx = null;   // 这条命令启动 / 操作过的 Codex 任务卡（§17.5；钩子由 codex.js 注册）
+  if (t.name === 'Bash' && bashDecorator) {
+    try { cx = bashDecorator(rootOf(s), t); } catch (_) { cx = null; }
+  }
+  if (cx) cls.push('has-codex');
   cls.push('st-' + st);
   cls.push('cat-' + toolCategory(t.name));   // 彩色区分：按工具类别着色（读取/编辑/命令/MCP/联网/子代理/Todo）
   if (ag) cls.push('k-agent');
@@ -1417,7 +1507,7 @@ function renderTool(s, t, el, cls) {
   const fpath = t.input && typeof t.input === 'object' ? (t.input.file_path || t.input.notebook_path) : null;
   if (typeof fpath === 'string' && fpath && FILE_TOOLS.has(t.name)) {
     // 文件工具：标题行右侧的文件 chip（本机：预览；服务器：复制路径）
-    nodes.push(h('div', { class: 'tool-headrow' }, head, fileChip(s, fpath, { tool: true, cls: 'tool-fchip' })));
+    nodes.push(h('div', { class: 'tool-headrow' }, head, fileChip(s, fpath, { tool: true, cls: 'tool-fchip', cwds: [t.cwd, t.resCwd] })));
   } else nodes.push(head);
   if (Array.isArray(t.result) && !t.isError) {
     // Read 读图片 / MCP 截图：卡片上直接显示缩略图条（不用展开）
@@ -1425,6 +1515,7 @@ function renderTool(s, t, el, cls) {
     if (row) nodes.push(row);
   }
   if (ag && ag.st) nodes.push(agentCardRow(s, t, ag));
+  if (cx) nodes.push(cx);
   if (t.expanded) {
     const body = h('div', { class: 'tool-body' });
     if (t.input) body.appendChild(renderToolInput(t.name, t.input, t.structured));
@@ -1456,12 +1547,20 @@ function bashExtras(s, t) {
   const pvs = urls.map((u) => { const b = urlPreviewButton(s, u); return b ? h('span', { class: 'url-wrap' }, h('span', { class: 'mono url-t' }, u), b) : null; }).filter(Boolean);
   if (!paths.length && !pvs.length) return null;
   return h('div', { class: 'tool-sec' }, h('div', { class: 'tool-sec-title' }, '涉及的文件 / 地址'),
-    h('div', { class: 'fchips' }, paths.map((p) => fileChip(s, p)), pvs));
+    h('div', { class: 'fchips' }, paths.map((p) => fileChip(s, p, { cwds: [t.cwd, t.resCwd] })), pvs));
 }
 
 /** 子代理结束通知：小系统行「子代理「…」已完成 · 2.8s · 0 次工具调用」，结果可展开，点击打开抽屉 */
 function renderSubnote(s, item, el, cls) {
   const n = item.note || {};
+  if (item.bg) {
+    const ln = bgNoteLine(n, item.desc);
+    cls.push('bg-note', 'tone-' + ln.tone);
+    el.className = cls.join(' ');
+    el.title = (item.ts ? fmtTime(item.ts) + '\n' : '') + (n.summary || '');
+    el.replaceChildren(h('div', { class: 'sa-note-line' }, icon('terminal'), h('span', { class: 'sa-note-text' }, ln.text)));
+    return;
+  }
   const root = rootOf(s);
   const aid = n.agentId || (n.toolUseId && root.subByTool.get(n.toolUseId)) || null;
   const a = aid ? root.subagents.get(aid) : null;

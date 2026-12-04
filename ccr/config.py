@@ -43,6 +43,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "keep_awake": True,
     # 自动归档（ccr/autoarchive.py，SPEC §15.4）：「项目」里这么多天没有活动且空闲的会话移到「历史会话」；0 = 关闭（7–365）
     "auto_archive_days": 30,
+    # GPU 监控（ccr/gpumon.py，SPEC §16）：某张卡空闲这么多分钟就在后台提醒；0 = 关闭后台提醒（面板仍可手动看，
+    # 看的时候才采）；否则 5–240
+    "gpu_idle_alert_min": 20,
+    # 是否采集张量核等 GPM 指标（nvidia-smi dmon --gpm-metrics；用户在作业里 profiling 时可以关掉）
+    "gpu_gpm": True,
 }
 
 PERMISSION_MODES = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions", "dontAsk"]
@@ -137,8 +142,11 @@ def _validate_field(key: str, value: Any) -> Any:
         return value.strip()
     if key in ("ssh_multiplex", "fake", "notify_enabled", "notify_on_done", "notify_on_attention"):
         return _as_bool(key, value)
-    if key == "keep_awake":
+    if key in ("keep_awake", "gpu_gpm"):
         return _as_bool(key, value)
+    if key == "gpu_idle_alert_min":
+        from . import gpumon as ccr_gpumon   # 延迟导入（gpumon 依赖本模块）
+        return ccr_gpumon.validate_alert_min(value)
     if key == "auto_archive_days":
         from . import autoarchive as ccr_archive   # 延迟导入（与 api_keys 相同）
         return ccr_archive.validate_days(value)

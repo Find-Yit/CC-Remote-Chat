@@ -3,7 +3,7 @@ import { Api, EventStream, takeLoginCode, REMOTE, CREDENTIALS } from './api.js';
 import { h, icon, spinner, fmtRelTime, fmtSize, basename, truncate } from './dom.js';
 import {
   createState, ensureSession, forgetSession, applyEnvelope, applyToSession, releaseHold, applyHistory, applyScreen, mountSession,
-  addLocalNotice, scrollToBottom, refreshTail, currentDialog, setModelList, revealItem, flushNow,
+  addLocalNotice, scrollToBottom, refreshTail, currentDialog, setModelList, revealItem, flushNow, setBashDecorator, applyCodex,
 } from './render.js';
 import { toast, confirmDialog, promptDialog, jobsPopover, newSessionDialog, JOBID_RE, isLocalMeta, targetQuery } from './dialogs.js';
 import { openModelModal, openEffortModal, TermPanel, effortLockText, appliedToast } from './tui.js';
@@ -20,7 +20,7 @@ import { modeName, cycleOf } from './modes.js';
 import { ComposerControls } from './composerbar.js';   // 输入框底栏：模型/effort 胶囊、权限模式、Shift+Tab
 import { AutoSize } from './autosize.js';  // 输入框自适应高度（镜像测量，不临时缩小输入框，打字不抖）
 import { PromptNav, promptsFromItems, mergePending, addPending, historyDir, recallInto } from './prompthist.js';   // 输入框 ↑/↓ 历史
-import { sessionStatus, rowClass, isUnread, docTitle, badgeCount } from './sessrow.js';   // 侧栏行状态（新回复 / 待处理）
+import { sessionStatus, rowClass, isUnread, docTitle, badgeCount, codexMark } from './sessrow.js';   // 侧栏行状态（新回复 / 待处理）
 import { buildLayout, compareSessions, flatten, locate, projectOf, projectKey, projectName, normPath, inProject, targetOf, CHAT_KEY,
   moveSession as layoutMoveSession, moveSessionEdge, moveSessionStep, moveProject, moveProjectEdge, moveProjectStep,
   aggregate, projectHeader, sectionHead, CollapseStore, HomeBook } from './projects.js';   // 侧栏：项目（按运行位置 + cwd 归组）与聊天
@@ -41,6 +41,9 @@ import { setWidthWrapper } from './chatwidth.js';   // 聊天宽度（设置里�
 import { SidebarResizer, dockedWidth } from './sidebarwidth.js';   // 侧栏右缘拖拽改宽度（手机远程访问不启用；首帧由 theme.js 写好）
 import { applyServerUI, historyTargetFor } from './serverui.js';   // 没配置服务器（config.host 为空）时隐藏作业号面板等（SPEC §15.5）
 import { ArchiveNotice, archivedTag } from './autoarchive.js';   // 自动归档的提示与「已归档」标签（SPEC §15.4）
+import { GpuMonitor } from './gpumon.js';   // 服务器作业的 GPU 监控：侧栏「GPU」按钮、右侧 GPU 面板、后台空闲提醒（SPEC §16）
+import { CodexUI, cxIcon } from './codex.js';   // Codex 任务（codexd）：Bash 卡上的任务卡、输入框上方托盘 / 提问钉卡、右侧 Codex 面板（SPEC §17）
+import { sessionCodexCounts } from './codexdata.js';
 
 const $ = (id) => document.getElementById(id);
 const api = new Api({ onAuthLost: (msg) => showAuthLost(msg) });
@@ -80,7 +83,9 @@ let modelCtrl = null;       // {sid, ctrl} 当前打开的模型弹窗
 let termOpen = localStorage.getItem('ccr.term') === '1';
 let term = null;
 let saUI = null;            // 子代理托盘 + 抽屉（subagents.js）
+let codexUI = null;         // Codex 任务卡 / 托盘 / 面板（codex.js；面板与子代理抽屉互斥）
 let pvPanel = null;         // 右侧预览面板（preview.js）
+let gpuMon = null;          // GPU 监控（gpumon.js）：独立的右侧面板，与预览面板互斥
 let hintBar = null;         // CLI 快捷键提示条（hotkeys.js）
 const statsBar = new StatsBar();   // 统计（上下文圆环 / 花费 / tok/s）：只建一次，boot 时挂进输入框底栏的固定槽位，之后原地更新
 // claude 输入框里的图片（[Image #N]）：输入框顶部的图片条 + 拖动覆盖层；imgOps = sid -> 进行中的图片操作（串行）
@@ -190,6 +195,7 @@ const state = createState({
   onModelList: (s) => { if (modelCtrl && modelCtrl.sid === s.sid && s.modelList) modelCtrl.ctrl.setFull(s.modelList); },
   onModelInfo: () => scheduleUI(),
   onSubagent: (s, aid, added, reset) => { if (saUI) saUI.onUpdate(s, aid, added, reset); if (pvPanel) pvPanel.onSessionUpdate(s); scheduleUI(); },
+  onCodex: (s, res) => { if (codexUI) codexUI.onUpdate(s, res); updateDocTitle(); scheduleUI(); },
   onFlush: minimapFlush,
   onRemoved: (sid, data) => { dropSession(sid); archiveNotice.onRemoved(data); },   // 会话在别的窗口被删除 / 被自动归档（后端推 app/removed）
 });
@@ -216,11 +222,26 @@ async function boot() {
   setWidthWrapper(keepReadingWrap);
   window.addEventListener('ccr:chatw', () => { if (minimap) minimap.measure(); });
   $('composer-stats').appendChild(statsBar.el);
-  saUI = new SubagentUI({ api, toast, stopper: new AgentStopper({ api, toast, confirm: confirmDialog }) });
-  pvPanel = new PreviewPanel({ host: $('app'), onState: () => updateChgBtn() });
-  // 侧栏右缘拖拽改宽度（SPEC §15.3）：给主区域留够宽度（扣掉停靠的预览面板），拖动中保持时间线的阅读位置（WebKit 没有滚动锚定）。
+  saUI = new SubagentUI({ api, toast, stopper: new AgentStopper({ api, toast, confirm: confirmDialog }), onOpen: () => { if (codexUI) codexUI.close(); } });
+  // Codex 任务（SPEC §17）：Bash 卡下方的任务卡（主时间线与子代理抽屉都经 render.js 的钩子）、托盘、面板（与子代理抽屉互斥）
+  codexUI = new CodexUI({ api, toast, reveal: revealItem, flush: flushNow,
+    openSubagent: (s, aid) => saUI.open(s, aid), closeSubagent: () => saUI.close(),
+    refreshDrawerTools: () => saUI.refreshTools(), apply: (s, d) => applyCodex(s, d) });
+  setBashDecorator((root, t) => codexUI.decorate(root, t));
+  // GPU 面板（SPEC §16）：打开时收起预览面板（变成右缘胶囊）、窄窗口收起侧栏抽屉；预览面板重新展开时关掉 GPU 面板
+  gpuMon = new GpuMonitor({ api, button: $('gpu-btn'), host: $('app'), toast,
+    onOpen: () => { if (pvPanel && !pvPanel.root.hidden) pvPanel.setCollapsed(true); closeSidebarOnNarrow(); } });
+  pvPanel = new PreviewPanel({ host: $('app'), onState: () => {
+    updateChgBtn();
+    if (gpuMon && pvPanel && !pvPanel.root.hidden) gpuMon.closePanel();
+  } });
+  // 侧栏右缘拖拽改宽度（SPEC §15.3）：给主区域留够宽度（扣掉停靠的预览面板 / GPU 面板），拖动中保持时间线的阅读位置（WebKit 没有滚动锚定）。
   // 手机远程访问：侧栏是抽屉，不创建手柄、不应用保存的宽度
-  if (!REMOTE) new SidebarResizer($('sidebar'), { reserve: () => dockedWidth(pvPanel.root), wrap: keepReadingWrap }).watch(pvPanel.root);
+  if (!REMOTE) {
+    const sbr = new SidebarResizer($('sidebar'), { reserve: () => dockedWidth(pvPanel.root) + dockedWidth(gpuMon.root), wrap: keepReadingWrap });
+    sbr.watch(pvPanel.root);
+    sbr.watch(gpuMon.root);
+  }
   initViz({ api, getConfig: () => config, toast, panel: pvPanel });
   // CLI 快捷键提示：「转到后台运行」(Ctrl+B Ctrl+B)、「立即发送排队消息」(Ctrl+X Ctrl+S)；按钮与键盘和弦共用同一组动作
   hintBar = new HintBar($('hint-bar'), { onBackground: () => hintAction('background'), onSendNow: () => hintAction('send_now') });
@@ -252,6 +273,7 @@ async function boot() {
   }
   if (!api.token) { showAuthLost(''); return; }
   initSysNotify();
+  gpuMon.start();   // 常驻每 30 秒拉 /api/gpu/summary（角标 + 空闲提醒）；没配置服务器时只等配置变化
   // API key 列表/用量（会话头 chip、会话列表标签用）：变化时重画
   onApiKeysChange(() => { headerKey = ''; listKey = ''; scheduleUI(); if (historyItems) renderHistoryList(); });
   loadApiKeys(api).then(() => loadUsage(api)).catch(() => {});
@@ -621,7 +643,7 @@ function placeOf(m) { return isLocalMeta(m) ? '本机' : '计算节点'; }
 function statusInput(s) {
   const m = s.meta;
   return { meta: m, dialog: currentDialog(s), busy: isBusy(s), subRunning: runningSubagents(s),
-    jobEnded: jobEnded(m), localSeen: s.localSeen };
+    jobEnded: jobEnded(m), localSeen: s.localSeen, codex: codexCountsOf(s) };   // codex：Codex 在等你也算进角标（§17.8）
 }
 
 /** 状态（优先级见 sessrow.js）：死状态 > 待处理（对话框）> 运行中 > 新回复（完成但未看）> 空闲 */
@@ -661,6 +683,18 @@ async function markUnseen(s) {
   }
 }
 
+/** Codex 任务计数 {running, waiting}（本页已收到的任务优先，其次会话 meta.codex；SPEC §17.5） */
+function codexCountsOf(s) {
+  return sessionCodexCounts(s.codex, s.meta);   // 本地摘要优先；否则 meta.codex（没有任务时后端发 null → 标记消失）
+}
+
+/** 侧栏行里的 Codex 标记：琥珀「Codex 等你审批」/「Codex 在问」/ 小的 Codex 在跑（数字） */
+function codexBadge(s) {
+  const mk = codexMark(codexCountsOf(s));
+  if (!mk) return null;
+  return h('span', { class: 'cx-mark ' + mk.kind, title: mk.title }, cxIcon(), mk.text);
+}
+
 /** 正在运行的子代理数（本地摘要优先，其次会话 meta.subagents） */
 function runningSubagents(s) {
   if (isDead(s.meta)) return 0;
@@ -695,6 +729,9 @@ function effortLabel(s) {
 function chordHints() {
   const s = liveSession();
   if (!s || isDead(s.meta) || currentDialog(s) || document.querySelector('dialog[open]')) return null;
+  // 焦点在 Codex 面板里（给 codex 写消息）时不拦和弦：那里的 Ctrl+B / Ctrl+X 不是给 claude 终端的
+  const ae = document.activeElement;
+  if (ae && ae.closest && ae.closest('.cx-panel')) return null;
   return screenHints(s);
 }
 
@@ -825,6 +862,7 @@ function renderAll() {
   const s = activeSession();
   if (s) refreshTail(s);
   if (saUI) saUI.setSession(liveSession());
+  if (codexUI) codexUI.setSession(liveSession());
   if (pvPanel) pvPanel.setSession(s);
   updateChgBtn();
   if (minimap) minimap.setSession(s && s.view ? s : null);
@@ -882,7 +920,8 @@ function sessionRow(s, st, stText, sec) {
         m.cwd && !inProj ? h('span', { class: 'mono', title: m.cwd }, cwdLabel(m)) : null,
         h('span', { class: 'st-label st-' + st }, stText),
         h('span', { class: 'api-tag' + (m.launch && m.launch.api_key_id ? '' : ' is-default') + (m.api_key_missing ? ' missing' : ''), title: '所用 API：' + apiLabel(m) }, apiLabel(m, { short: true })),
-        runningSubagents(s) ? h('span', { class: 'sa-badge', title: '正在运行的子代理' }, icon('agent'), String(runningSubagents(s))) : null)),
+        runningSubagents(s) ? h('span', { class: 'sa-badge', title: '正在运行的子代理' }, icon('agent'), String(runningSubagents(s))) : null,
+        codexBadge(s))),
     toBottom, del);
   // 点这一行（包括点已选中的那一行）= 看过了：清除「新回复」
   row.addEventListener('click', () => { markSeen(s); activate(s.sid); });
@@ -986,7 +1025,7 @@ function renderSessionList() {
   }
   const statuses = new Map(sessions.map((s) => [s.sid, statusOf(s)]));
   const key = JSON.stringify([layout.projects.map((g) => [g.key, g.name, g.sids, projCollapse.has(g.key)]), layout.chats,
-    sessions.map((s) => [s.sid, sessionTitle(s), s.meta.jobid, s.meta.cwd, statuses.get(s.sid), isActive(s), runningSubagents(s), apiLabel(s.meta, { short: true })])]);
+    sessions.map((s) => [s.sid, sessionTitle(s), s.meta.jobid, s.meta.cwd, statuses.get(s.sid), isActive(s), runningSubagents(s), apiLabel(s.meta, { short: true }), codexMark(codexCountsOf(s))])]);
   if (key === listKey) return;
   listKey = key;
   // 整个列表重建：记下焦点在哪一项（会话行 / 项目标题 / 「+」），重建后放回去
@@ -1505,6 +1544,7 @@ function applyConfigUI() {
   $('host-label').textContent = (config.host ? ' @' + config.host : '') + (config.fake ? '（演示模式）' : '');
   // 没配置服务器：隐藏作业号面板与历史的「服务器 / 本机」切换，历史只看本机（不改记住的偏好；填上 host 后恢复）
   applyServerUI(config);
+  if (gpuMon) gpuMon.onConfig(config);   // 填上 / 清空 SSH 主机、改了提醒分钟数 / GPM：GPU 按钮与提醒立即跟上
   const ht = historyTargetFor(config, localStorage.getItem('ccr.histTarget'));
   if (ht !== historyTarget) {
     historyTarget = ht;

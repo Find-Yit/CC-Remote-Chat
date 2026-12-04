@@ -14,6 +14,9 @@
 //   从 dmg / 隔离位置（AppTranslocation）/ 只读卷直接运行时不启动后端，只提示先拖到「应用程序」。没有 CCRBundled 时一切照旧。
 // - 系统通知（SPEC §14.12，默认关闭）：页面经页面世界的 ccrNotify handler 请求发通知；开关存 UserDefaults CCRSysNotify，
 //   只有用户在设置里第一次打开开关时才请求通知授权（启动时绝不请求）；点通知 → 激活窗口并打开对应会话。
+//   程序坞角标：接入过通知中心的 app，角标受「系统设置 → 通知 → 标记应用程序图标」控制（没授权 / 没申请 .badge 会被
+//   静默吞掉），所以只在用户操作过（开关 / 「允许显示角标」按钮，UserDefaults CCRNotifyTouched）之后才碰通知中心；
+//   授权变化、应用被激活时强制重刷一次角标（applyBadge(force:)）。
 //
 // 编译（tools/make_app.sh 会做）：xcrun swiftc -O -swift-version 5 -target arm64-apple-macos12.0 \
 //   -framework Cocoa -framework WebKit -o "CC Remote Chat" tools/macapp/main.swift
@@ -570,6 +573,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     func applicationDidBecomeActive(_ notification: Notification) {
         ensureBackend(trigger: "激活")
+        // 用户可能刚从「系统设置 → 通知」切回来（打开了角标开关）；也顺带补救 Dock 重启后角标丢失
+        applyBadge(force: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -641,9 +646,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         // 侧栏「新回复」+「待处理 / 待信任目录」（/model、/effort 面板不算）：页面把会话数写在标题前缀 "(n) "
         // （static/sessrow.js badgeCount / docTitle）→ 程序坞角标。这里只解析前缀，口径全在页面里。
         // 关窗只是 orderOut，页面和 SSE 还活着，标题照常变化，所以关窗后角标也会更新
-        let n = Self.unreadCount(t)
+        applyBadge(force: false)
+    }
+
+    /// 程序坞角标 = 页面标题前缀 "(n) " 的 n（n > 0 才显示）。AppKit 在客户端缓存 badgeLabel，值没变就不通知 Dock：
+    /// 通知授权变化（角标被系统放行）/ 应用被激活时用 force 先设 nil 再设回，强制 Dock 重刷一次；目标为 nil 时不用折腾。
+    func applyBadge(force: Bool) {
+        let n = Self.unreadCount((webView?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
         let badge: String? = n > 0 ? "\(n)" : nil
-        if NSApp.dockTile.badgeLabel != badge { NSApp.dockTile.badgeLabel = badge }
+        let tile = NSApp.dockTile
+        if force, badge != nil {
+            // 先清掉，下一轮 runloop 再按当时的标题设回（同一轮里两次赋值可能被合并，Dock 收不到变化）
+            tile.badgeLabel = nil
+            DispatchQueue.main.async { [weak self] in self?.applyBadge(force: false) }
+        } else if tile.badgeLabel != badge {
+            tile.badgeLabel = badge
+        }
     }
 
     /// "(n) ..." → n（1–6 位数字，后面必须跟一个空格）；其它 → 0。与 static/sessrow.js 的 titleCount 同一规则
@@ -1045,12 +1063,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 // 经**页面世界**的 `ccrNotify` handler（WKScriptMessageHandlerWithReply，页面拿到 Promise）交给这里：
 // 只接受主框架、本应用 origin、当前显示本应用页面时的消息 → 字段校验（ccrParseNotify）→ 开关（UserDefaults CCRSysNotify，
 // 默认关）→ 「当前会话 + 窗口在前台」不弹 → 每分钟最多 kMaxNotifyPerMinute 条 → UNUserNotificationCenter。
-// - 授权只在用户第一次打开开关时请求（op=enable）；启动时只在开关已经打开过时设 delegate（不请求、不弹框）。
+// - 授权只在用户操作时请求（op=enable 打开开关 / op=badge「允许显示角标」按钮），都申请 [.alert, .badge]；
+//   启动时只在开关已经打开过时设 delegate（不请求、不弹框）。
+// - 懒接入：app 一旦碰过 UNUserNotificationCenter（哪怕只是 getNotificationSettings），程序坞角标就受「系统设置 → 通知
+//   → 标记应用程序图标」控制，没授权时被静默吞掉。所以用户操作过之前（UserDefaults CCRNotifyTouched，开关打开过也算）
+//   op=status 不调用任何 UN API，直接回 auth / badge = "unknown"；全新安装的 app 不接入通知中心，角标直接能用。
 // - 同一会话用同一个 identifier（ccr.<sid>）：新的替换旧的，通知中心里每个会话只留一条；不带声音（提示音由后端 afplay 负责）。
 // - 点通知 → 激活窗口 → 页面派发 ccr-native-open-session（页面还没准备好就先记下，等它 op=status 时取走，60 秒内有效）。
 // - 不读写剪贴板、不碰 ~/.claude*；日志只记失败原因，不记通知内容。
 
 let kSysNotifyKey = "CCRSysNotify"
+let kNotifyTouchedKey = "CCRNotifyTouched"   // 本 app 已经因为用户操作接入过通知中心（之前 op=status 不碰 UN）
 let kMaxNotifyPerMinute = 30
 let kOpenPendingTTL: TimeInterval = 60
 
@@ -1157,6 +1180,12 @@ final class SysNotifier: NSObject, WKScriptMessageHandlerWithReply {
         set { UserDefaults.standard.set(newValue, forKey: kSysNotifyKey) }
     }
 
+    /// 已经因为用户操作接入过通知中心（开关打开着也算）。没接入时不调用任何 UN API（见上面「懒接入」）
+    var touched: Bool {
+        get { enabled || UserDefaults.standard.bool(forKey: kNotifyTouchedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: kNotifyTouchedKey) }
+    }
+
     /// 启动时调用：开关打开过才设 delegate（点通知能打开会话）。不请求授权、不弹任何框
     func setUp(_ c: AppController) {
         controller = c
@@ -1176,6 +1205,15 @@ final class SysNotifier: NSObject, WKScriptMessageHandlerWithReply {
         }
     }
 
+    nonisolated static func badgeName(_ s: UNNotificationSetting) -> String {
+        switch s {
+        case .enabled: return "enabled"
+        case .disabled: return "disabled"
+        case .notSupported: return "notSupported"
+        @unknown default: return "unknown"
+        }
+    }
+
     // MARK: 页面消息（只接受主框架、本应用 origin、正在显示本应用页面）
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
@@ -1191,6 +1229,8 @@ final class SysNotifier: NSObject, WKScriptMessageHandlerWithReply {
         case "enable":
             guard let on = body["on"] as? Bool else { return replyHandler(nil, "bad request") }
             enable(on) { replyHandler($0, nil) }
+        case "badge":
+            badge { replyHandler($0, nil) }
         case "post":
             guard let req = ccrParseNotify(body) else { return replyHandler(nil, "bad request") }
             post(req) { replyHandler($0, nil) }
@@ -1205,7 +1245,8 @@ final class SysNotifier: NSObject, WKScriptMessageHandlerWithReply {
         }
     }
 
-    /// {available, enabled, auth, open?, error?}；open = 点通知时页面还没准备好、记下来的会话（取走即清）
+    /// {available, enabled, auth, badge, open?, error?}；open = 点通知时页面还没准备好、记下来的会话（取走即清）。
+    /// 没接入过通知中心（touched == false）→ 不调用任何 UN API，auth / badge 回 "unknown"
     func status(_ done: @escaping @MainActor ([String: Any]) -> Void) {
         var open: String? = nil
         if let p = pendingOpen {
@@ -1215,13 +1256,21 @@ final class SysNotifier: NSObject, WKScriptMessageHandlerWithReply {
         let on = enabled
         let err = lastError
         guard Self.supported else {
-            done(["available": false, "enabled": false, "auth": "unavailable", "open": open ?? NSNull()])
+            done(["available": false, "enabled": false, "auth": "unavailable", "badge": "unknown", "open": open ?? NSNull()])
+            return
+        }
+        guard touched else {
+            var r: [String: Any] = ["available": true, "enabled": false, "auth": "unknown", "badge": "unknown",
+                                    "open": open ?? NSNull()]
+            if let e = err { r["error"] = e }
+            done(r)
             return
         }
         UNUserNotificationCenter.current().getNotificationSettings { s in
             let auth = Self.authName(s.authorizationStatus)
+            let badge = Self.badgeName(s.badgeSetting)
             DispatchQueue.main.async {
-                var r: [String: Any] = ["available": true, "enabled": on && auth != "denied", "auth": auth,
+                var r: [String: Any] = ["available": true, "enabled": on && auth != "denied", "auth": auth, "badge": badge,
                                         "open": open ?? NSNull()]
                 if let e = err { r["error"] = e }
                 done(r)
@@ -1229,30 +1278,28 @@ final class SysNotifier: NSObject, WKScriptMessageHandlerWithReply {
         }
     }
 
-    /// 打开 / 关闭开关。打开且从没问过 → 这时才请求授权（系统弹「是否允许通知」）；被拒绝过 → 保持关闭（页面提示去系统设置）
+    /// 打开 / 关闭开关。打开且从没问过 → 这时才请求授权（系统弹「是否允许通知」，[.alert, .badge]）；
+    /// 被拒绝过 → 保持关闭（页面提示去系统设置）
     func enable(_ on: Bool, _ done: @escaping @MainActor ([String: Any]) -> Void) {
         lastError = nil
         guard Self.supported else { enabled = false; return status(done) }
         if !on {
+            if enabled { touched = true }   // 开着 = 已接入（旧版本打开过的没有这个键）：关掉之后照样如实查状态
             enabled = false
             NativeLog.write("系统通知：已关闭")
             return status(done)
         }
+        touched = true   // 先记下「已接入」，再碰通知中心
         UNUserNotificationCenter.current().delegate = delegate
         UNUserNotificationCenter.current().getNotificationSettings { s in
             let st = s.authorizationStatus
             DispatchQueue.main.async {
                 switch st {
                 case .notDetermined:
-                    NativeLog.write("系统通知：用户打开了开关，请求授权")
-                    UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, error in
-                        let msg = error?.localizedDescription
-                        DispatchQueue.main.async {
-                            NativeLog.write("系统通知：授权结果 = \(granted ? "允许" : "不允许")\(msg.map { "（\($0)）" } ?? "")")
-                            self.enabled = granted
-                            self.lastError = granted ? nil : msg
-                            self.status(done)
-                        }
+                    self.requestAuth("用户打开了开关") { granted, msg in
+                        self.enabled = granted
+                        self.lastError = granted ? nil : msg
+                        self.status(done)
                     }
                 case .denied:
                     self.enabled = false
@@ -1264,6 +1311,76 @@ final class SysNotifier: NSObject, WKScriptMessageHandlerWithReply {
                 }
             }
         }
+    }
+
+    /// 「允许显示角标」/「打开系统设置」按钮（op=badge，只由用户点击触发）。按授权状态：
+    /// - notDetermined：请求 [.alert, .badge]（系统弹授权框）；只授权，**不**打开横幅通知开关（enabled 不变）
+    /// - 已授权但角标没开：再请求一次 [.alert, .badge]（已决定过的不会弹框，只是让系统设置里出现「标记应用程序图标」开关），
+    ///   然后打开系统设置里本 app 的通知页
+    /// - denied：直接打开系统设置的通知页
+    /// 授权结果回来后强制重刷角标；回包与 op=status 相同
+    func badge(_ done: @escaping @MainActor ([String: Any]) -> Void) {
+        lastError = nil
+        guard Self.supported else { return status(done) }
+        touched = true   // 先记下「已接入」，再碰通知中心
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            let st = s.authorizationStatus
+            let bs = s.badgeSetting
+            DispatchQueue.main.async {
+                switch st {
+                case .notDetermined:
+                    self.requestAuth("用户点了「允许显示角标」") { granted, msg in
+                        self.lastError = granted ? nil : msg
+                        self.status(done)
+                    }
+                case .denied:
+                    NativeLog.write("系统通知：通知已被拒绝，角标也不显示；打开系统设置")
+                    self.openNotificationSettings()
+                    self.status(done)
+                default:
+                    if bs == .enabled {
+                        NativeLog.write("系统通知：角标已允许，强制重刷一次")
+                        self.controller?.applyBadge(force: true)
+                        self.status(done)
+                    } else {
+                        self.requestAuth("已授权但角标关着（\(Self.badgeName(bs))），补申请 .badge") { _, _ in
+                            self.openNotificationSettings()
+                            self.status(done)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 唯一请求授权的地方（只由 enable / badge 调用，都是用户操作）：申请 [.alert, .badge]，结果写日志、强制重刷角标
+    func requestAuth(_ why: String, _ then: @escaping @MainActor (Bool, String?) -> Void) {
+        NativeLog.write("系统通知：\(why)，请求授权（alert + badge）")
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge]) { granted, error in
+            let msg = error?.localizedDescription
+            DispatchQueue.main.async {
+                NativeLog.write("系统通知：授权结果 = \(granted ? "允许" : "不允许")\(msg.map { "（\($0)）" } ?? "")")
+                self.controller?.applyBadge(force: true)
+                then(granted, msg)
+            }
+        }
+    }
+
+    /// 打开「系统设置 → 通知 → 本 app」（macOS 13+ 的 System Settings 扩展 URL）；打不开时退回通知总页
+    func openNotificationSettings() {
+        let id = Bundle.main.bundleIdentifier ?? ""
+        var urls = ["x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)",
+                    "x-apple.systempreferences:com.apple.preference.notifications"]
+        if #unavailable(macOS 13) { urls.reverse() }   // macOS 12 的「系统偏好设置」不认 Settings.extension
+        for s in urls {
+            guard let u = URL(string: s) else { continue }
+            if NSWorkspace.shared.open(u) {
+                NativeLog.write("系统通知：已打开系统设置（\(s)）")
+                return
+            }
+            NativeLog.write("系统通知：打不开 \(s)")
+        }
+        NativeLog.write("系统通知：打不开系统设置")
     }
 
     func post(_ req: CCRNotifyRequest, _ done: @escaping @MainActor ([String: Any]) -> Void) {

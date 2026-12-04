@@ -439,7 +439,8 @@ def main(argv=None) -> int:
             lock.release()
             return 2
     # 提示音：回合完成 / 需要操作时在本机 afplay（与 CLI 的 Stop hook 同一个声音），设置在 config.json
-    manager = SessionManager(store.get, data_dir, notifier=Notifier(store.get))
+    notifier = Notifier(store.get)
+    manager = SessionManager(store.get, data_dir, notifier=notifier)
     history = HistoryService(store.get)
     # 防休眠（ccr/keepawake.py）：有会话在干活时 caffeinate -i -w <本进程>；fake 模式只记日志、不起真进程
     from ccr.keepawake import KeepAwake
@@ -447,6 +448,9 @@ def main(argv=None) -> int:
     # 自动归档（ccr/autoarchive.py，SPEC §15.4）：启动 5 分钟后第一次检查，之后每小时一次
     from ccr.autoarchive import AutoArchiver, parse_delays
     archiver = AutoArchiver(manager, store.get, data_dir, **parse_delays(args.archive_delays))
+    # GPU 监控（ccr/gpumon.py，SPEC §16）：服务器作业的 GPU 状态 + 后台空闲提醒；fake 模式用假数据源，不 ssh
+    from ccr.gpumon import GpuMonitor
+    gpumon = GpuMonitor(store.get, data_dir, notifier=notifier)
     updater = None
     if args.bundled:   # dmg 版自动更新（SPEC §14.11）：.app 里有 UPDATE.json + BUILD 才启用；从源码运行时不创建
         try:
@@ -459,6 +463,7 @@ def main(argv=None) -> int:
             updater = None
     try:
         server = CCRServer(manager, store, history, port=args.port, dev=args.dev, keepawake=keepawake, archiver=archiver,
+                           gpumon=gpumon,
                            **({"updater": updater} if updater is not None else {}))
     except OSError as e:
         log.error("启动服务器失败：%s", e)
@@ -469,6 +474,7 @@ def main(argv=None) -> int:
     server.start()
     keepawake.start()
     archiver.start()
+    gpumon.start()
     remote = None
     if ccr_remote_access is not None:   # 只有 <data>/remote.json 开启时才起第二个监听口；失败不影响本机口
         try:
@@ -510,6 +516,10 @@ def main(argv=None) -> int:
             keepawake.stop()   # 结束 caffeinate（-w 也会兜底）
         except Exception:  # noqa
             log.exception("结束防休眠出错")
+        try:
+            gpumon.stop()   # 关总管的 stdin（远端自己清理 ccr-gpumon step），要在关 ssh 复用连接之前
+        except Exception:  # noqa
+            log.exception("停止 GPU 监控出错")
         try:
             manager.shutdown()
         except Exception:  # noqa

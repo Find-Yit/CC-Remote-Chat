@@ -15,6 +15,7 @@
    `--resume <uuid>`（续接）、`--model <value>`、`--permission-mode <acceptEdits|auto|bypassPermissions|manual|dontAsk|plan>`、`--dangerously-skip-permissions`、`--effort <low|medium|high|xhigh|max>`，以及**仅当用户选择了某个已保存的 API key** 时的 `--settings <HOME>/.cc-remote-chat/keys/<16 位 hex>.json`（路径只能由 node_agent 自己生成并校验 `^<HOME>/\.cc-remote-chat/keys/[0-9a-f]{16}\.json$`；本地/前端传入的 `--settings` 一律拒绝；不用 `--settings '<json>'`）。不选则什么都不加（= 用户平时直接敲 `claude`；选"服务器默认"= 不加 `--settings`，与以前完全一致）。**禁止**任何其它参数（尤其 `--plugin-dir`、`--append-system-prompt`、`--system-prompt`、`--mcp-config`、`--session-id`、`-p`…）。
 3. **不注入任何环境变量**：tmux server 由 srun step 启动，环境 = 该 step 的环境（等同用户 `srun --pty bash` 后再开 tmux）。不设置 `CLAUDE_*`、`ANTHROPIC_*`、`HOME` 等（fake 测试模式除外，见 §5）。实测（v2.1.330）启动时设 `ANTHROPIC_AUTH_TOKEN` 环境变量会被 settings.json 的 `env` 覆盖、无效；选 key 一律走上面的 `--settings` 文件（只覆盖 `env.ANTHROPIC_AUTH_TOKEN` / 可选 `env.ANTHROPIC_BASE_URL`，其它设置仍取 settings.json；主会话与子代理都走该 key）。**key 只在 claude 启动时读取**（实测运行中原子替换 `--settings` 文件不生效），所以"换 API" = 以 `--resume <当前 claude_session_id>` + 新的 `--settings` 续接重启（§4.2 restart）。明文 key 绝不进 argv（计算节点共享，`ps` 可见）、env、日志。
 4. **不写**本地或远端的 `~/.claude*`、`~/.codex`、任何其它 dotfile。远端运行时痕迹 = tmux 套接字 `/tmp/tmux-<uid>/ccr`、Slurm step，以及（仅当用户选择了 API key 时）node_agent 写的 `~/.cc-remote-chat/keys/<sha256(key+"\n"+base_url)[:16]>.json`：目录 0700（不存在则创建；已存在须属主=本人且权限正好 0700，上级 `~/.cc-remote-chat` 须属主=本人且他人不可写，逐级 `O_NOFOLLOW` 拒绝软链接），文件 `O_CREAT|O_WRONLY|O_TRUNC|O_NOFOLLOW` 0600、拒绝软链接/硬链接，内容**严格**为 `{"env":{"ANTHROPIC_AUTH_TOKEN":<key>[,"ANTHROPIC_BASE_URL":<url>]}}`（写后复核；同一 key+地址复用同一文件，内容一致不重写）。这是 node_agent 唯一允许写的文件。本地数据只在 `~/.cc-remote-chat/`（`api_keys.json`、`session_keys.json` 均 0600）。
+   例外（与 Claude Code 无关）：§17 用户在 Codex 面板里点「插话 / 排队 / 打断 / 回答」时，agent 调用用户自己的 `codexctl`（子命令白名单、`--by 用户`），由 codexctl 写 codexd 自己的文件（任务的 `run/ctl/`、`run/answers/`、`decisions.md`、`feed.jsonl` 等）；程序本身不直接写这些文件。
 5. **按键只来自用户操作**：程序**绝不自动**回答权限审批、目录信任、AskUserQuestion 等对话框；只有用户在界面上点击后才发送对应按键。例外（都是用户点击某个按钮触发的固定序列）：关闭会话时发送 `/exit`；用户在"切换模型/effort"界面确认后，程序在 `/model`、`/effort` 面板里按方向键导航并按 `s`/Enter；"中断"=Esc；**本机会话里用户在输入框按 ⌘V 粘贴的内容里有图片时按一次 `C-v`**（= 用户在终端里按 Ctrl+V，由 claude 自己读剪贴板，§4.2「图片」）。用户点图片条上某张图片的 × 后，用 ← / → 把光标挪到那张 `[Image #N]` 后面按退格、再整理空格并把光标挪回末尾（= 用户在终端里删掉这一张；每一步都带 guard 就地核对光标位置与图片编号，§4.2 `remove_image`）。本程序与测试**绝不读写系统剪贴板**（浏览器 paste 事件里的 clipboardData 是用户自己按 ⌘V 交给网页的，只用来判断"有没有图片"和显示缩略图，不上传、不落盘）。
    **任何"确认类"按键（提交输入框的 Enter、对话框选项的 Enter、面板的 s/Enter、Shift+Tab）都先核对最新屏幕，并带 `guard` 让 agent 在 send-keys 前就地重抓屏复核**（§2 `keys`）；核对不通过就一个键都不按、返回 409，绝不把 Enter 打进刚弹出的对话框。
 6. `/model`、`/effort` 的确认**按面板提示行决定**（绝不盲按）：提示行含 `s to use this session only` → 仅本会话按 `s`（默认）；只有 `Enter to use this session only`（实测 `/effort` 面板在 max 档，无 `Enter to save`）→ 仅本会话按 Enter（CLI 明示的"仅本会话"）；用户明确点"保存为默认"→ 提示行必须含 `Enter to save` 才按 Enter，否则 409 `save_unsupported`；其它提示行一律 409 `unexpected_panel`。**绝不发 Tab**（`/effort` 面板的 Tab = 切换 Ultracode）。
@@ -58,7 +59,7 @@
 
 ## 2. 远端组件：node agent
 
-`ccr/node_agent.py`：**独立脚本**（不 import ccr 包），源码作为 `python3 -I -u -c <源码>` 的参数传给计算节点执行；本地 fake 模式直接 `python3 -I -u ccr/node_agent.py`。只用标准库、兼容 3.8+。除 `start` 带 `api_key` 时写的 `~/.cc-remote-chat/keys/<指纹>.json`（§0.4）外**不写任何文件**（源码测试：只有 `_open_private_dir`/`write_key_file` 可以出现 mkdir/O_CREAT/O_WRONLY/fchmod 等写操作）。stdin EOF 或 90s 未收到任何请求（含 `ping`）时退出。
+`ccr/node_agent.py`：**独立脚本**（不 import ccr 包），源码经 zlib + base64 作为 `python3 -I -u -c <BOOT> <b64>` 的参数传给计算节点执行（`agent_link.AGENT_BOOT` 解开后在 `__main__` 里 exec，并把 `sys.argv` 复原成 `["-c"]`；2026-12-03 起，原样传会超过单个参数 128 KiB 的上限，同 §16.2）；本地 fake 模式直接 `python3 -I -u ccr/node_agent.py`。只用标准库、兼容 3.8+。除 `start` 带 `api_key` 时写的 `~/.cc-remote-chat/keys/<指纹>.json`（§0.4）外**不写任何文件**（源码测试：只有 `_open_private_dir`/`write_key_file` 可以出现 mkdir/O_CREAT/O_WRONLY/fchmod 等写操作）。stdin EOF 或 90s 未收到任何请求（含 `ping`）时退出。
 
 协议：stdin/stdout 每行一个 JSON。
 - 请求 `{"id":int,"op":str,...}` → 响应 `{"id":int,"ok":true,"result":...}` 或 `{"id":int,"ok":false,"error":"中文说明"[,"code":"guard|tmux_busy"]}`
@@ -106,7 +107,7 @@ class AgentLink:
     def check_job(self) -> bool | None                               # 同步 squeue：True=作业已结束（并进入 ended）/False=还在/None=查不到
     def close(self) -> None
 ```
-- agent 进程：`ssh -T <复用参数同 v1 remote.ssh_base_argv> <host> "bash -lc 'exec srun --jobid=J --overlap -n1 -N1 [-w <节点>] -u -J ccr-agent python3 -I -u -c <引用后的源码>'"`；远端字符串逐层 `shlex.quote`；本地 `shell=False`；不传 env。每 30s 发 `ping`。
+- agent 进程：`ssh -T <复用参数同 v1 remote.ssh_base_argv> <host> "bash -lc 'exec srun --jobid=J --overlap -n1 -N1 [-w <节点>] -u -J ccr-agent python3 -I -u -c <BOOT> <b64>'"`（b64 = 源码的 zlib + base64，见 §2）；远端字符串逐层 `shlex.quote`；本地 `shell=False`；不传 env。每 30s 发 `ping`。
 - **作业状态（以 squeue 为准）**：首次连接前、以及每次连不上/断开后，执行 `squeue -h -j J -o '%T|%N'`：无输出或报 `Invalid job id` → 作业已结束；状态为 COMPLETED/COMPLETING/CANCELLED/FAILED/TIMEOUT/NODE_FAIL/PREEMPTED/… 也算结束；squeue 本身查不了（ssh 失败）时退而看 srun 报错里是否有 `has expired` / `Expired or invalid job`。已结束 → `on_state("ended", "作业 J 已结束…")`，停止重连循环（不再每 60s 白白 ssh+srun）。fake 模式不查。
 - **多节点作业**：`%N` 是节点列表表达式（`gpu[0001-0002]`）时，agent 用 `-w <列表第一个节点>` 钉住；连上后以 hello 的 `slurm_node` 为准记住节点，之后重连与 keeper 都 `-w` 到同一节点（tmux 套接字在节点本地 /tmp）。先有 keeper 后起 agent（app 重启）时同样按"列表第一个节点"规则，与当初 keeper 所在节点一致。单节点作业不加 `-w`（命令与以前完全相同）。
 - keeper 启动命令见 §1（tmux 路径用 agent `hello` 报告的 `tmux_path`，`shlex.quote`）；step 名固定 `ccr-keeper`；同一作业已有 `ccr-keeper` step 且 `server_alive` 为真时不重复启动。keeper 脚本：`T new-session -d -s _ccr_keeper "sleep 2147483647" || exit 0`（已有 keeper → 立即退出，不留第二个空转 step）；循环里 `list-sessions` **成功**且连续 600s 没有任何 `ccr-` 会话 → 自己 `kill-session -t _ccr_keeper`（keeper step 随之结束）。兜底"ensure_keeper 超时后 keeper step 才姗姗启动""app 崩溃没 stop_keeper"留下的空闲 keeper。
@@ -310,10 +311,12 @@ class AgentLink:
   - 发送：图片操作进行中时先等它结束并 `GET /screen` 取一帧最新屏幕（等待期间再按回车不重复发）；总是带 `expect_images`（图片条上此刻的编号，可以是空数组：屏幕上冒出用户没看到的图片时后端 409 `images_changed`，不会把它一起发出去），有图片时文本框为空也能发（只发图片）；只有图片的消息不进 ↑/↓ 历史。409 `images_changed` 等错误照常 toast、文字放回输入框。
   - 时间线：带图片的用户消息里 CLI 把开头的 `[Image #1] [Image #2] ` 也写进了文字，图片已在气泡里显示，渲染时去掉这串开头的占位（↑/↓ 历史、小格子预览、待出现消息的对账都按去掉后的文字）；isMeta 的 `[Image: source: …]` 不显示。
   - 颜色只用现有变量（`--bg-subtle`、`--border-strong`、`--text-2/3`、`--accent(-soft)`、`--warn`），浅色 / 深色同一套写法（回放页第 1e 节量对比度）。
+- **粘贴的内容**（`static/pasted.js`，CLI 2.1.336 冒烟发现；真机样例 `fixtures/transcript_pasted_bg_2_1_336.jsonl`）：CLI 把长粘贴写成用户消息里的 `<pasted_content id="3aab">\n原文\n</pasted_content id="3aab">`（结束标签也带 id，前后可以有用户自己打的文字）。时间线上每个粘贴块显示成用户气泡里的「粘贴的内容」折叠块（`details.paste-block`，回形针图标 + 「N 行 · M 字」，**默认折叠**，展开状态记在条目上、重新渲染不丢；正文最高 50vh 可滚动），前后的文字照旧是 `.user-text`。条目的 `text` 存**去掉标签后的纯文字**（粘贴原文接在前后文字之间）——↑/↓ 历史、左侧小格子预览、复制按钮、待出现消息的对账都按它；会话内查找搜粘贴原文（块头部的「粘贴的内容」/ 行数不算），命中在折叠的块里时展开它（「在折叠的「粘贴的内容」里」）；引用回复照常（选中块里的文字）。后端标题 / 历史列表（`history.clean_title_text`）去掉标签、保留内容。没有结束标签的不认（原样显示）。
 - 对话框卡片的选项按钮 `choose` 总是带卡片渲染时的指纹 `expect`；409 `dialog_changed` → toast"对话框已变化，请重新确认"并立即 `GET /screen` 刷新卡片。
 - 作业已结束（meta.link=`ended`）：横幅"作业 J 已结束，可在新作业上续接"+"在新作业上续接"按钮（= 改 jobid 续接），头部"重连"变成"换作业续接"，不再显示"正在自动重连…"。
 - 关闭/重启遇 409 `link_down` → 确认框"强制关闭/强制重启"（带 `force:true`）；删除遇 409 → 确认框"强制删除"（`DELETE ?force=1`）。meta.state=waiting 但画面没识别出对话框时，横幅引导打开终端面板。
 - **子代理**（`static/subagents.js`）：输入框上方的托盘**只列出正在运行的子代理**（状态图标、description、agentType · model、实时走秒、工具调用次数、最近一个动作）；子代理完成/失败/终止后立即从托盘移除，没有运行中的子代理时托盘隐藏（用户要求）；点击任一项（或 Agent 卡上的"查看过程"、结束通知行）打开右侧抽屉：顶部 prompt / 状态 / usage / 结果，下方复用主聊天渲染器显示完整过程并实时追加。主聊天里 Agent/Task 卡显示子代理状态行；`<task-notification>` 不再显示为用户消息，而是小系统行"子代理「…」已完成 · 2.8s · 0 次工具调用"（结果可展开）；其它 `promptSource=system` / 非 human 的 `origin.kind` 注入消息显示为系统行（历史预览同样处理，`ccr/history.py` 保留 `origin.kind`/`promptSource`）。
+- **后台命令的结束通知**（`static/bgtask.js` + `ccr/subagents.is_bg_command_note`，CLI 2.1.336 冒烟发现）：Bash `run_in_background` 结束时 CLI 也注入一条 `<task-notification>`（`origin.kind = task-notification`、`promptSource = system`），但 summary 是 `Background command "<描述>" completed (exit code 0)`、没有 `<result>` / `<usage>`，task-id（如 `bkt13gx2f`）也符合子代理 id 的形状——以前被当成子代理（冒烟会话多出 6 个「子代理」、时间线写「子代理「Background command …」已完成 · 查看过程」）。现在：summary 以 `Background command|bash|shell "` 开头，或 tool-use-id 对应带 `run_in_background` 的 Bash 调用且没有结果 → 后台命令；tool-use-id 对应 Agent / Task 调用时一律按子代理。后端不为它建子代理（不进托盘、不计数）；时间线显示一行「后台命令已结束：<描述>（退出码 0）」（描述取 Bash 调用的 `description`，没有就取 summary 里的；退出码非 0 / failed = 「后台命令失败」红色，killed = 「后台命令已停止」黄色），没有「查看过程」与按钮；那张 Bash 卡的状态从「已在后台运行」变成「后台已结束（退出码 0）」/「后台失败（退出码 1）」/「后台已停止」。真的子代理通知不受影响。
 - **输入框：/ 命令与 @ 文件补全**（`static/complete.js` + `static/slashcmds.js`，后端 `ccr/complete.py`；参考 Orca 的动态命令列表、T3 的 @ 文件补全，只看思路）：
   - `/`（只在输入框开头、`/` 后没有空白和 `/`）：弹层列出 CLI 内置命令 + 自定义命令。内置 = 按 CLI 版本的静态表（2.1.332：真机空输入框只输入 `/`、按 ↓ 翻完补全列表逐项记录，85 项 = 80 项内置命令与随 CLI 附带的 skill + 用户自己的 skill + 插件命令；别名取自同版本二进制里的命令定义；中文说明，英文原文在悬停提示），会话的版本取 transcript 条目的 `version`，表里没有这一版时用不晚于它的最近一版并在标题行注明。自定义 = `GET …/complete/commands`：项目（cwd 及往上到 home 之前的 `.claude/commands/**/*.md`、`.claude/skills/*/SKILL.md`，近的优先）→ 用户（`~/.claude/commands`、`~/.claude/skills`）→ 已启用插件（settings 的 `enabledPlugins` 为 true，安装位置取 `~/.claude/plugins/installed_plugins.json`，名字 `插件名:命令`）。命令名 = 子目录用 `:` 连起来（与 CLI 一致）；frontmatter 取 `description`（没有时取 `when_to_use`、再取正文第一行）、`argument-hint`、`name`，`user-invocable: false` 的不列。同名只留一个（自定义优先）。
   - 只读与上限：对 `~/.claude` 与项目 `.claude` 不跟随软链接（每级目录 lstat；文件 `O_NOFOLLOW` + fstat 普通文件，只读开头 16KB；软链接的命令 / skill 只列名字、说明处写「软链接，未读取说明」；`~/.claude` 本身是软链接时整个不读并在弹层里说明）；最多 400 项、读 400 个文件、命名空间 4 层；settings.json 只取 `enabledPlugins`（其它键读进来立刻丢掉、绝不返回）；插件安装目录必须在 `~/.claude/plugins/` 之下且每级都是真目录。
@@ -364,7 +367,7 @@ class AgentLink:
 ### 9.2 本机 agent（同一份 `ccr/node_agent.py`）
 - AgentLink（jobid=`local`）：`argv = [sys.executable, "-I", "-u", <node_agent.py>, "--local"]`，本地 `subprocess`、`shell=False`、新会话。**本机模式只用 argv 标志传递，不用环境变量**（tmux server 与 claude 会继承 agent/keeper 的环境，绝不能让 `CCR_*` 之类的变量漏进 claude）。
 - env = `agent_link.local_env()` = **白名单**，等同终端.app 新开窗口：只保留 `HOME USER LOGNAME SHELL TMPDIR SSH_AUTH_SOCK __CF_USER_TEXT_ENCODING` 与 `LANG`/`LC_*`，`PATH` 重置为 `/usr/bin:/bin:/usr/sbin:/sbin`（login(1) 默认），其余（Homebrew、npm-global、代理…）全部由 `$SHELL -l -i` 按用户自己的 ~/.zprofile、~/.zshrc 加载；没有 UTF-8 的 LANG 时按系统地区（`defaults read -g AppleLocale`）补 `LANG=<地区>.UTF-8`（与终端.app"启动时设置语言环境变量"一致）。**绝不原样继承 app 进程环境**：实测 app 若从另一个 Claude Code 会话里启动，环境里会有 `CLAUDECODE=1`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`、`ANTHROPIC_AUTH_TOKEN`、`AI_AGENT` 等，原样传给本机 claude 会让它以为自己是别的会话的子进程。`TMUX*`、`CCR_*` 自然也不会带上。
-- node_agent `LOCAL = "--local" in sys.argv[1:]`（远端以 `python3 -I -u -c <源码>` 运行时 `sys.argv == ["-c"]`，不可能误入）：
+- node_agent `LOCAL = "--local" in sys.argv[1:]`（远端以 `python3 -I -u -c <BOOT> <b64>` 运行，BOOT 执行源码前把 `sys.argv` 复原成 `["-c"]`，不可能误入）：
   - tmux：`shutil.which("tmux")`，再试 `/opt/homebrew/bin/tmux`、`/usr/local/bin/tmux`；找不到报"本机找不到 tmux（可用 brew install tmux 安装）"。所有调用仍是 `-L ccr -f /dev/null`。
   - `claude_command()`：`[<shell>, "-l", "-i", "-c", 'exec claude "$@"', "claude"]`。`<shell>` = `$SHELL`，必须是 `/etc/shells` 里列出的绝对路径、basename ∈ {zsh, bash, sh, ksh, dash, mksh}（命令串用了 POSIX 的 `"$@"`；fish 等不行）且可执行，否则 `/bin/zsh`（再否则 `/bin/bash`）。理由：等同用户在终端.app 里（登录 + 交互式 shell）敲 `claude`，PATH / 代理 / nvm 等与平时完全一致。远端同样是登录 + 交互式：`bash -l -i -c`（见 §2 start）。参数白名单（§0.2）与 `--settings` 规则完全相同，参数作为 `"$@"` 原样传给 claude，不经 shell 拼接。
   - `hello` 多返回 `"local": true`（远端/fake 为 false），本机 `slurm_node` 恒为 null。
@@ -434,8 +437,14 @@ class AgentLink:
 点击任意聊天图片（用户附件、工具结果、工具卡缩略图条、markdown 本机图片、本轮图片；以及输入框图片条上的缩略图，§7）打开：适应窗口；单击 = 适应窗口 ↔ 原始尺寸（已是原尺寸时 2×）；Ctrl+滚轮 / 触控板捏合缩放（`wheel` 监听 `passive:false` + `preventDefault` 拦住页面缩放），以鼠标位置为锚点；`+`/`-`/`0`；放大后拖拽平移；同一条目及相邻连续工具卡内的图片 ←/→ 切换；Esc 关闭（`preventDefault`，不会顺带关掉子代理抽屉）；按钮：复制图片（`navigator.clipboard.write`，非 png 先经 canvas 转 png）、下载、本机且知道文件路径时"在 Finder 中显示""用默认应用打开"。Read 读图片、MCP 截图的工具卡在标题下直接显示缩略图条。
 
 ### 10.3 文件路径 chip（`static/filelinks.js`，规则移植自 T3 Code markdownLinks.ts / fileLinks.ts）
-来源：文件工具（Read/Write/Edit/MultiEdit/NotebookEdit）标题行右侧的小 chip；markdown 行内代码与链接里像路径的文本（含 `/` 或带 `:行号`、末段有扩展名或是 Makefile 等、排除主机名/版本号/省略段 `…/`、带空格只认绝对路径）；markdown 图片 `![](本机路径)`（本机显示缩略图）；Bash 命令参数与输出里的绝对路径（工具卡展开后"涉及的文件 / 地址"）。相对路径按会话 cwd（transcript 条目的绝对 `cwd`）解析。
-本机：`POST /local/stat` 批量确认（40ms 合批、每批 ≤200 个，多出来的连同等待者放回下一批；缓存 30s/不存在 4s），存在的文件可点 → 面板，目录 → 在 Finder 中显示，不存在灰显、点击复制路径；服务器：chip 不预先查询，点击 → 面板 file 标签（§10.10；不存在 / 目录在面板里说明，可复制路径），工具卡标题行的小 chip 也是「预览」。
+来源：文件工具（Read/Write/Edit/MultiEdit/NotebookEdit）标题行右侧的小 chip；markdown 行内代码与链接里像路径的文本（含 `/` 或带 `:行号`、末段有扩展名或是 Makefile 等、排除主机名/版本号/省略段 `…/`、带空格只认绝对路径）；markdown 图片 `![](本机路径)`（本机显示缩略图）；Bash 命令参数与输出里的绝对路径（工具卡展开后"涉及的文件 / 地址"）。相对路径（不以 `/`、`~` 开头）按 **chip 所在条目自己的 cwd**（transcript 条目的绝对 `cwd`，记在时间线条目上；Bash 卡片另记工具结果条目的 cwd）解析为「主路径」，条目没有 cwd 时按会话 cwd（最近条目的 cwd，其次 meta.cwd）——以前一律按渲染那一刻的会话 cwd，结果取决于渲染时机。
+**相对路径的候选位置**（2026-12-01，`static/pathfind.js` 纯函数 + `filelinks.chipAlternates`）：claude 常 cd 到子目录干活，回复里写的相对路径未必相对会话目录（真实例子：会话目录 `exp`、回复写 `phase2/…/summ.sh`，文件在 `exp/pilot/phase2/…`）。主路径不存在时，按下面的顺序在候选里取**第一个存在的**（文件或目录，与主路径的处理一致）：
+  1. 条目自己的 cwd（及工具结果条目的 cwd）+ 相对路径；
+  2. 会话目录：渲染时的会话 cwd、当前的会话 cwd、meta.cwd（可能是 `~/…`，交给后端展开）+ 相对路径；
+  3. transcript 里出现过的、以 `/` + 相对路径 结尾的绝对路径（或 `~/…`）：扫已加载的条目文字——assistant 文本、思考、工具参数与结果（含 toolUseResult 浅层）、系统行原文、本地命令与输出、子代理结束通知（task-notification 的 result / summary）、子代理抽屉缓存的条目；最近的条目先扫，总共最多扫 300 万字符、最多取 12 个。匹配要求在段边界上（`a/b.sh` 不匹配 `/x/xa/b.sh`，也不匹配 `/x/a/b.sh.bak`；`.sh` 后紧跟中文算边界），往左找起点到换行 / 引号 / 括号 / `=,;:` / 中文标点为止，有不含空格的起点只取最左边那个，否则才认带空格的路径（最多 4 个空格），`//` 开头的（URL）不算；相对路径含 `..` 的不做这一类；
+  4. transcript 里出现过的其它 cwd（最近出现的优先，记最近 64 个）+ 相对路径。
+  去重（不含主路径），最多 24 个；已经是绝对路径 / `~` 的 chip 不找候选。候选只在需要时才算（会话条目数不变时同一相对路径只算一次）。命中后 chip 加 `.alt`、`data-path` 换成真实路径、title 写「原路径 不存在，这是在其它位置找到的」；面板路径栏与标签显示真实绝对路径，路径栏旁有「其它位置」小标签（悬停说明原路径）。回放页 / 历史预览（`hist:`）照旧：历史预览的 chip 只复制路径，不查任何候选。
+本机：`POST /local/stat` 批量确认（40ms 合批、每批 ≤200 个，多出来的连同等待者放回下一批；缓存 30s/不存在 4s），存在的文件可点 → 面板，目录 → 在 Finder 中显示，不存在灰显、点击复制路径；**主路径不存在的相对路径 chip** 再查一次候选（全部候选同时交给同一套合批，所以同一屏的这类 chip 合起来通常只多一次 `/local/stat`；每个 chip 最多一次额外查询），命中就变成可点，都不存在仍灰显、title 写「另试了 N 个位置」；服务器：chip 不预先查询，点击 → 面板 file 标签（§10.10；不存在 / 目录在面板里说明，可复制路径），工具卡标题行的小 chip 也是「预览」。
 `http://localhost:PORT/…`、`http://127.0.0.1:PORT/…`（**排除本 app 自己的端口**）旁边有"预览"按钮（仅本机）→ 面板 url 标签。
 
 ### 10.4 右侧预览面板（`static/preview.js`）
@@ -473,6 +482,7 @@ class AgentLink:
 ### 10.9 测试
 - `tests/test_node_agent.py::ImageRefTests`：引用/偏移/块路径、toolUseResult 去重、伪造 hash/偏移/路径、越权 sessionId 与 sid、非法 ref 格式、子代理引用、软链接拒绝、不给 ref 时行为不变。
 - `tests/test_srvfiles.py`（§10.10）：agent 的 `file_stat` / `file_read`（软链接逃逸 / 目录 / FIFO / `/dev` / 敏感目录 / dot 段 / `.` `..` / 超限 / 权限拒绝 / 授权根目录 / 打开后复核 / 检查后被替换 / 分块 / 签名、独立线程池、源码里没有写操作）、`ccr/textenc.py`、`SessionManager.file_op` 白名单、后端经**真正的 node_agent 子进程**的 HTTP 测试（响应头 / CSP / CORS 与本机一致、charset 与转码、只取开头、拒绝、cap 作废、缓存与签名、分块读与中途变化、下载 attachment / 分块 / 中途变化断开、链路断开 / 超时 / 作业结束 / 排队上限 / 下载并发、fake 模式的数据目录）与 `static/textdecode.js`（node）；`tests/test_remote_access.py` 远程口允许 `srvfile/stat` 与 `/preview` 下载。回放页 14j 节。
+- `tests/test_pathfind.py`（node 跑 `static/pathfind.js`：解析与规范化、后缀匹配的段边界 / 中文 / 空格 / `~/` / URL / 行号、候选顺序 / 去重 / 上限 / 扫描上限、transcript 文字的扫描顺序、出现过的 cwd）；回放页 14p 节（服务器：渲染不查、点了先主路径再一次候选、真实路径与「其它位置」、下载、加载中点下载、试过的位置、段边界；本机：一次额外 `/local/stat`、可点、灰显、Bash 卡片按工具结果条目的 cwd；历史预览不查；浅色 / 深色对比度）。
 - `tests/test_preview.py`：路径策略（dot 段、`..`、软链接逃逸、特殊文件、大小上限、数据目录与 fake HOME、`~/Library`）、根目录与 cap、HTTP（CSP、CORS、方法限制、Host、cap 错误、非本机/已删会话、HEAD、相对资源）、`/local/*`（仅本机、token、open 的 argv 与拒绝）、blob 路由（文件头识别、LRU、415/403/404、token）、`SessionManager.get_blob` 越权。
 - `tests/test_changes.py`（node 跑 changes.js：紧凑计数、路径、各类编辑、卡片汇总、子代理条目解析、ChangeTracker 的轮 / 增量 / 待定结果 / reset / 子代理归轮与移除 / NotebookEdit / 长会话增量成本）；回放页第 14b 节「右侧代码改动栏」（空状态、文件数与 +/−、各标签、按轮切换、行号、懒渲染、全部展开/折叠、实时更新时时间线 scrollHeight / scrollTop / 列宽与会话头高度不变、联动、开关与记忆、浅色深色对比度 ≥ 4.5、不发请求）。
 - `tests/test_timeline.py`（node 跑 finder.js / toolview.js / quote.js / mdtable.js / chatwidth.js 的纯函数：查找的匹配 / 条目内容 / 导航 / 计数 / 起点 / 找回 / 位置映射，档位过滤与「只看对话」、阅读位置锚点，引用拼接 / 拆分 / diff / 去重，表格转 Markdown / CSV 含转义，宽度档位）；回放页第 14j 节「时间线工具」（查找：未渲染区、折叠的工具卡 / 思考 / 详情、被档位隐藏的条目、只画视口附近、`<mark>` 退路、流式新条目、⌘F / ⌘G / Esc、浅色深色对比度；档位：四档逐条核对、阅读位置、贴底、菜单；引用：消息 / 代码块 / 跨条 / 文件行号 / diff 选区、引用条、发送拼接、命令不带、气泡里的引用卡片；表格复制（桩）；聊天宽度：列宽、对齐、小格子、阅读位置；全程不发请求、不碰真实剪贴板）。
@@ -482,6 +492,7 @@ class AgentLink:
 ### 10.10 服务器会话的文件预览与下载、GB18030 文本（2026-11-28，`ccr/srvfiles.py`、`ccr/textenc.py`、`static/srvfiles.js`、`static/textdecode.js`）
 用户需求（调研清单第 4 项、第 13 项的 GBK 预览；参考 Orca v1.4.244 / v1.4.278 的远端文件预览与下载、T3 #43833，只看思路）：服务器会话里 transcript 提到的文件以前只能复制路径；现在和本机一样能在右侧面板打开，并能下载到本机。**全部只读**，在 Claude Code 看来没有任何区别（不发按键、不跑命令、不写文件）。
 - **入口**（都只在用户点击时）：transcript 的文件 chip（markdown 行内代码 / 链接 / 图片、Bash 参数与输出里的路径）、工具卡标题行的「预览」、「改动」栏与 diff 标签的「打开文件」。渲染聊天记录时**不发任何请求**（不像本机那样预先 stat：远端经 ssh + srun，长会话里几百个 chip 会挤占作业链路）；所以服务器 chip 一律显示为可点（`.fchip.remote.srv`，强调色），不存在 / 目录在面板里说明。
+- **相对路径的候选位置**（§10.3）：渲染时同样不发请求、不算候选。点击后面板 `srvLoad`（`srvResolve`）先按原来的方式查主路径（一次 `srvfile/stat`，1 个路径）；不存在且是相对路径 chip 时，才算出候选（≤24 个），用**一次** `srvfile/stat`（paths 数组，后端一次 ≤200）查全部，取第一个存在的：标签与路径栏换成真实路径（`tab.key` 不变，再点同一个 chip 回到这个标签）、标「其它位置」、chip 记下真实路径，然后照常加载。全都不存在 →「文件不存在」+ 折叠的「试过 N 个位置」（列出主路径与全部候选）+「重试」「复制路径」。「下载」（预览头）带同一组候选：标签还没查完就点下载时，也是先主路径、再一次候选查询，下载找到的真实文件。后端协议与 agent 的路径策略都没有改。
 - **链路**：前端 `POST /api/sessions/<sid>/srvfile/stat`（token）→ `ServerFiles.stat` → `SessionManager.file_op`（只允许 `file_stat` / `file_read`）→ 该作业的 agent（§2）。agent 按与本机相同的规则算出 cap 根目录（会话 cwd；cwd 是 home、`/`、`/tmp` 这类宽泛目录时只授权文件所在目录 / 文件本身），本地沿用本机预览的 cap 表（根目录带 `srv:` 前缀，与本机 cap 互不通用；会话删除 / 重启随 `preview.forget(sid)` 作废），返回 `/preview/<cap>/<远端 realpath>`：路径式地址让 HTML 的相对资源照常加载。`GET|HEAD /preview/<cap>/…` 先看 cap 是不是服务器 cap（`ServerFiles.owns`），是 → `ServerFiles.serve`：本地再做一层字符串预检（dot 段、`.`/`..`、敏感目录；fake 模式 agent 就在本机，另按身份查本程序数据目录，fake HOME 除外）→ agent `file_read`（agent 端完整策略，§2）→ 与本机**同一个** `response_headers`（nosniff、no-referrer、no-store、CORP、HTML/SVG 沙箱 CSP、PDF 不带 CSP、其它严格 CSP、只对沙箱页面的 script/style/font 回 ACAO: null）+ `text_body`（charset）。
 - **允许的范围与本机预览一致**：同一套拒绝规则（任何以 `.` 开头的段——`.ssh` `.claude` `.cc-remote-chat` `.git` `.env`…、`~/Library`、`/dev` `/proc` `/sys` 等；目录不列；设备 / FIFO / 套接字拒绝；realpath 不在 cap 根目录内 = 软链接逃逸拒绝）、同一套根目录规则（软链接指向 cwd 以外时按目标所在目录另发 cap，与本机 `local/stat` 相同）；被拒绝的路径 stat 一律 `exists:false`，不透露隐藏文件是否存在。不同：大小上限（预览 20MB，下载 512MB；本机预览 50MB）；没有「在 Finder 中显示 / 用默认应用打开 / localhost 预览 / 网页预览卡片 / 本轮图片」（`openable:false`）。
 - **读取**：预览整份读进内存（≤20MB，2MB 一块顺序取，`sig` 中途变了重读一次，还在变 → 409「文件在读取过程中发生了变化，请重试」）；超过 20MB → stat 给 `too_large`，面板说明并给「下载到本机」，GET 回 413。文本只取开头 `?ccr_head=2097152`（面板最多显示 2MB；`X-CCR-Partial: 1`、`X-CCR-Size: <总大小>`，提示「文件较大，只显示前 2MB」），超过 20MB 的日志也能看开头。**缓存**：最近打开的完整文件（每个 ≤20MB，合计 64MB / 64 个，10 分钟）；再次打开（含 HTML 先探测再由 iframe 加载、轮询发现变化后的刷新）把签名 `(size, mtime_ns, dev, ino)` 交给 agent，没变只回 `same`，变了重新取。**并发**：同时最多 4 个远端读取、排队超过 16 个回 503「服务器文件请求过多」（沙箱页面里的脚本也拿得到自己的预览地址，防止刷爆作业链路）；agent 端另有独立的 2 线程池。
@@ -534,14 +545,21 @@ class AgentLink:
 - **判定不另造一套**：完成 = meta.`done_at` 变大（与提示音、侧栏「新回复」同一个判定，§12 / §15.1），且此刻 `unread`；需要操作 = meta.`attn_at` 变大（与「需要我操作时」提示音同一个去抖与去重），且此刻 state 仍是 `waiting` / `trust`。页面对每个会话记下看到过的最大 `done_at` / `attn_at`：bootstrap 后 `seed`（基线，不通知）；之后第一次见到的会话（新建 / 别的窗口新建的 `added` meta）也只记基线；SSE 重连回放、`/events` 回放的旧 meta 不会再通知；超过 10 分钟的时间戳不通知（防御）。`/events` 回放期间（`hold`）的 meta 只会更旧。
 - **何时弹**：设置里的「系统通知」开关打开（存在原生壳的 UserDefaults `CCRSysNotify`，默认关闭，只对这个原生窗口生效），且（窗口不在前台 **或** 不是当前打开的会话）。页面用 `document.visibilityState === 'visible' && document.hasFocus()` 判断前台；消息带 `current`（是不是当前会话），原生壳再用 `NSApp.isActive && window.isKeyWindow && 可见` 核对一次。同一会话同一种通知 20 秒内只发一次（不同种类照发）；原生壳里同一会话用同一个 identifier（新的替换旧的，通知中心里每个会话只留一条）。
 - **内容**：标题 = 会话标题（`display_title`，清掉控制字符，最多 120 字）；正文 = 「完成」/「需要审批：<工具>」（`Bash command` → `Bash`）/「需要回答：<问题标题>」/「需要确认：信任这个目录」/「需要处理：<对话框标题>」/「需要你处理」（最多 160 字）。通知不带声音（声音仍由 §12 的 afplay 负责）。
-- **通道**：页面 → `window.webkit.messageHandlers.ccrNotify.postMessage({op, …})`（WKScriptMessageHandlerWithReply，返回 Promise）。op：`status` → `{available, enabled, auth, open?, error?}`；`enable {on}` → 同上（**只有用户第一次打开开关时**原生壳才请求系统授权，绝不在启动时请求）；`post {sid, kind, title, body, current}` → `{ok, reason?}`；`clear {sid}`（用户打开会话时清掉它那条通知）。只有原生窗口里有这个 handler；浏览器 / Chrome / 手机里 `available = false`，什么都不做，设置里显示「只在 Mac 上的 CC Remote Chat 原生窗口里可用」（手机远程访问时整节不显示）。
+- **通道**：页面 → `window.webkit.messageHandlers.ccrNotify.postMessage({op, …})`（WKScriptMessageHandlerWithReply，返回 Promise）。op：`status` → `{available, enabled, auth, badge, open?, error?}`（`auth` 多一个 `unknown` = 原生壳还没接入通知中心、没去查；`badge` = `enabled` / `disabled` / `notSupported` / `unknown`，老原生壳没有这个字段 → 页面当作 `unknown`）；`enable {on}` → 同上（**只有用户第一次打开开关时**原生壳才请求系统授权，绝不在启动时请求）；`badge`（只由设置里角标按钮的点击触发）→ 同上；`post {sid, kind, title, body, current}` → `{ok, reason?}`；`clear {sid}`（用户打开会话时清掉它那条通知）。只有原生窗口里有这个 handler；浏览器 / Chrome / 手机里 `available = false`，什么都不做，设置里显示「只在 Mac 上的 CC Remote Chat 原生窗口里可用」（手机远程访问时整节不显示）。
 - **点通知**：原生壳激活窗口并执行 `ccr-native-open-session` 事件脚本（detail.sid），页面监听者 `preventDefault` 表示接手，然后与点侧栏那一行相同：打开该会话并标为已读（§15.1 的「清除只认用户操作」：点通知就是用户操作）。会话还没加载出来（冷启动 / 页面正在重新加载）→ 页面先记下，bootstrap `seed` 之后再打开（60 秒内有效）；页面没接手 → 原生壳记下，页面下次 `op=status` 时取走。
-- 设置弹窗（`sysNotifySection`）：开关 + 说明（何时弹、内容、不带声音、只对原生窗口）+ 按授权状态的提示（第一次会弹系统授权框 / 已授权 / 在「系统设置 → 通知」里被关掉时提示去那里打开，琥珀色圆点）。
-- 测试：`tests/test_sysnotify.py`（Notifier 的 attention 回调与提示音同一规则、不看响不响；meta.attn_at；node：基线 / 回放 / 前台当前会话 / 合并 / 正文 / 消息字段 / 打开会话 / 没有 handler；main.swift 的 ccr-notify-script 一段单独编译用 JavaScriptCore 核对；源码规则）；回放页第 14s 节（stub 掉 handler 核对调用时机与内容、设置里的开关只在点击时 op=enable、浅色 / 深色）。
+- 设置弹窗（`sysNotifySection`）：开关 + 说明（何时弹、内容、不带声音、只对原生窗口）+ 按授权状态的提示（第一次会弹系统授权框——`auth` 为 `unknown` 时同样按这个口径 / 已授权 / 在「系统设置 → 通知」里被关掉时提示去那里打开，琥珀色圆点）。
+- **程序坞角标与通知授权**（2026-12-01，用户报告：macOS 27 上 `lsappinfo` 显示 StatusLabel 已设、程序坞上却没有数字）：在新版 macOS 上，app 一旦接入过通知中心（哪怕只调用过 `getNotificationSettings`），程序坞角标（§15.1 的 `(n)`）就受「系统设置 → 通知 → 该 app → 标记应用程序图标」控制：授权 `notDetermined`、或授权时没申请 `.badge`，角标都被**静默**吞掉；只申请过 `.alert` 的 app 系统设置里没有角标开关；已决定过授权的 app 再申请 `[.alert, .badge]` 不会再弹框，只会静默加上角标开关（默认关）；从没接触通知中心的 app 角标照常显示（参考 cmux PR manaflow-ai/cmux#14242、crbug 579714589）。以前每次页面加载 `init → refresh → op=status` 都会让原生壳查一次授权，等于把从没打开过系统通知的 app 也接入了通知中心。现在：原生壳**懒接入**（§14.12，用户操作之前 `status` 不碰通知中心、回 `auth / badge = unknown`）；授权都申请 `[.alert, .badge]`；设置里「系统通知」开关下面加一行「程序坞角标」（只在原生窗口里、`available` 时显示），纯函数 `badgeInfo(status)` 按状态给说明和按钮：
+  - `auth` 不是 denied 且 `badge = enabled`：「程序坞图标上会显示需要你看的会话数（新回复 + 待处理）」，没有按钮；
+  - `auth` 为 `unknown` / `notDetermined`，或 `badge = unknown`（含老原生壳）：说明「macOS 要求通知授权后才显示程序坞图标上的数字」（`notDetermined` 明说「还没授权，所以现在不显示」、琥珀色圆点；`unknown` 时原生壳没去查，可能正常也可能已被吞掉，所以写「看得到数字就不用管；看不到就点按钮」），按钮「允许显示角标」，点了提示「在系统弹出的授权框里点『允许』；只授权，不会因此弹通知横幅」；
+  - 已授权（authorized / provisional）但 `badge` 为 `disabled` / `notSupported`：「角标在系统设置里关着」，按钮「打开系统设置」，提示到「通知 → CC Remote Chat」里打开「标记应用程序图标」；
+  - `denied`：通知被拒绝、角标也不显示，按钮「打开系统设置」。
+  按钮 → `op=badge`（`SysNotify.requestBadge`），回包刷新这一行；进行中按钮禁用（防连点）；老原生壳不认这个 op（reject）→ 提示更新 app。设置弹窗开着时窗口 `focus`（从系统设置切回来）重读一次 `op=status`；弹窗关掉即移除监听。
+- 测试：`tests/test_sysnotify.py`（Notifier 的 attention 回调与提示音同一规则、不看响不响；meta.attn_at；node：基线 / 回放 / 前台当前会话 / 合并 / 正文 / 消息字段 / 打开会话 / 没有 handler / `badgeInfo` 的各种 auth × badge 组合与老回包 / `setStatus` 的 badge 解析 / `requestBadge`；main.swift 的 ccr-notify-script 一段单独编译用 JavaScriptCore 核对；源码规则含懒接入、`[.alert, .badge]`、badge op 不动 enabled、强制重刷）；回放页第 14s 节（stub 掉 handler 核对调用时机与内容、设置里的开关只在点击时 op=enable、角标一行的各状态 / 按钮只在点击时 op=badge / 防连点 / focus 重读 / 老原生壳、浅色 / 深色）。
 
 ### 12.2 防休眠（2026-11-28，`ccr/keepawake.py`、`static/keepawake.js`）
 用户需求（调研清单第 1 项）：有会话在干活时不让 Mac 空闲睡眠（服务器会话在跑时 Mac 睡着了 ssh 会断）。
 - **在干活** = 侧栏的「在干活」（§15）：meta.`working`（主会话 busy，或 idle 但子代理在跑）且 state 是 busy / idle、link 不是 `down` / `ended`（侧栏显示「连接断开」/「作业已结束」的不算）。等审批 / 等回答（waiting / trust）、启动中、已退出、出错都不算。本机与服务器会话都算。
+  另外（2026-12-04，§17.8）：**本机会话**（jobid=`local`）的 Codex 任务在跑（meta.`codex.running` > 0，link 不是 down / ended）也算在干活——Codex 跑在这台 Mac 上，睡着了它也停；服务器会话的 Codex 不算（跑在服务器上，Mac 睡不睡不影响它）。Codex 等你审批 / 在问不算在跑（与 Claude 的等审批一样）。`keepawake.local_codex_running(meta)`。
 - **做法**：后端线程每 5 秒读一次 `SessionManager.list_sessions()`（只读 meta）。有会话在干活 → 运行 `/usr/bin/caffeinate -i -w <后端 pid>`（argv、不经 shell、`start_new_session`、stdin/stdout/stderr = /dev/null、不改环境变量）；全部空闲满 60 秒 → SIGTERM 结束（2 秒不退再 SIGKILL）。期间来回切换不重复起进程；caffeinate 意外退出 / 起不来 → 30 秒后再试；找不到可执行文件只警告一次。`-i` 只阻止**空闲**系统睡眠：合上盖子、手动睡眠照样会睡，显示器照常熄灭。后端正常退出时 `stop()` 结束它；被 kill -9 时 `-w` 让 caffeinate 自己退出。
 - **设置**：config.json 的 `keep_awake`（布尔，默认 true）。`POST /api/config` 改它时 `poke()`：关掉立即放开、打开且有会话在干活立即开始。手机远程口不能改（Mac 本机的电源设置，`remote_access.forbidden_config` → 403 `remote_forbidden`，混在别的字段里也整体拒绝），能看 `GET /api/keepawake`；设置里显示为禁用并说明「只能在 Mac 上修改」。
 - **fake 模式**（`app.py --fake`）：`dry_run` —— 状态机与 `/api/keepawake` 照常，只记日志「防休眠（演示模式，不运行 caffeinate）」，绝不起真进程。测试一律注入假 Popen / 时钟（`tests/test_keepawake.py`：开始干活 → 启动、argv、60 秒全空闲 → 结束、反复切换不重复起、关开关立即结束、后端关闭时结束、SIGTERM 不退 → SIGKILL、意外退出后的间隔、找不到可执行文件、演示模式不调用 Popen、后台线程 + poke、设置校验、server 挂钩；`tests/test_remote_access.py::TestRemoteKeepAwake`）。
@@ -642,7 +660,7 @@ class AgentLink:
   - 测试（`tests/test_bundled.py`）：BUILD 读取与校验、`app.pid` 只在给了标识时带 `build`；进程内（假的旧实例拿住锁）：旧后台不退出 → 退出码 1、只发过一次 SIGTERM、旧进程仍活着；标识相同 / 自己没有标识 / 非内置模式 → SIGUSR1；`--stop`、`--jobid --no-browser` 不变；端到端（fake、临时数据目录与 TMUX_TMPDIR、`--port 0`）：无标识的旧实例 → 新构建接管（旧进程退出码 0、新 `app.pid` 带标识、拿到登录链接）→ 同一构建再运行只 SIGUSR1（同端口、新登录码）→ 另一构建再接管；非内置模式即使有 BUILD 也只 SIGUSR1、`app.pid` 只有 pid。
 - **后端（`app.py --bundled`）**：运行时配置（不写盘）`local_tmux=<app.py 所在目录>/../bin/tmux`、`tmux_label=ccr-app`；没有 `--data-dir` 时默认 `~/.cc-remote-chat-app`。`public_config` 额外给前端 `tmux_label`（界面上"本机 tmux（-L …）"的说明据此显示；平时没有这个键）。
 - **agent_link**：本机 agent argv 追加 `--tmux=<路径> --tmux-label=ccr-app`（只在运行时配置给了这两项时；路径允许空格，`_TMUX_PATH_RE` 放开空格，进 keeper 脚本前一律 `shlex.quote`）；本机 keeper 与 fake 的本机 keeper 用同一标签；fake 的 `CCR_FAKE_TMUX` 优先用 `local_tmux`。后端以 `-B` 运行（`sys.flags.dont_write_bytecode`）时，agent、fake_tui、历史脚本等 Python 子进程也加 `-B`。
-- **node_agent `--local`**：`--tmux=` 指定的 tmux 只用它（不可执行就报错，不退回 PATH / Homebrew）；`--tmux-label=` 换掉 `-L ccr`；取值不合法直接退出（宁可起不来也不退回 `-L ccr`）。远端（`python3 -I -u -c <源码>`，argv 只有 `-c`）不受影响。
+- **node_agent `--local`**：`--tmux=` 指定的 tmux 只用它（不可执行就报错，不退回 PATH / Homebrew）；`--tmux-label=` 换掉 `-L ccr`；取值不合法直接退出（宁可起不来也不退回 `-L ccr`）。远端（`python3 -I -u -c <BOOT> <b64>`，执行时 argv 只有 `-c`）不受影响。
 - **terminfo**：macOS 14 起系统才有 `/usr/share/terminfo/74/tmux-256color`。本机 agent 的 `start` 在该文件不存在时命令前加 `set-option -g default-terminal screen-256color ;`（macOS 12/13）；文件存在时（14+）命令与以前完全相同。所有本机会话都做这个判断（不只内置模式）：它只在缺文件时生效，14+ 上行为不变，用 Homebrew tmux 从源码运行的用户在 12/13 上也受益。不打包 terminfo、不设 `TERMINFO_DIRS`。
 - **找不到 claude**：本机会话退出码 127（登录 shell 里没有 `claude`）时，时间线提示改为「找不到 claude 命令：请先安装 Claude Code，并确认在『终端』里能运行 claude」（`static/exitnotice.js`）；服务器会话与其它退出码文字不变。
 - **`tools/make_dmg.sh`**：下载件固定版本 + URL + SHA256，缓存在 `build/dmg-cache/`（gitignore）；整个组装在 `mktemp -d /tmp/ccr-dmg.XXXXXX` 里进行（swift 源码也先拷进去再编译），PATH 只有系统目录、`PKG_CONFIG_LIBDIR` 指向自建依赖（不让 Homebrew 混进来）；`compileall --invalidation-mode unchecked-hash -s <Resources> -p /` 预编译标准库与 `app/`（pyc 里没有构建路径，运行时不检查 mtime、也不会回写）；`chmod`、`xattr -cr`；逐个 `codesign -f -s - --timestamp=none` 所有内部 Mach-O，最后签外层 app（不用 `--deep` 签名），`codesign --verify --deep --strict` 校验；暂存目录放 app、`Applications -> /Applications`、`先读我.txt`，`hdiutil create -fs HFS+ -format UDZO -imagekey zlib-level=9` 输出 `dist/CC Remote Chat <版本>.dmg`。不用 Finder/AppleScript 布置 dmg 窗口，不弹任何 GUI、不用 `open`。
@@ -675,8 +693,12 @@ class AgentLink:
 - **开关与授权**：UserDefaults `CCRSysNotify`（默认 false）。启动时（`applicationDidFinishLaunching` → `sysNotifier.setUp`）只在开关打开过时设 `UNUserNotificationCenter.delegate`（为了点通知能打开会话）——**不请求授权、不弹任何框**。用户在设置里打开开关（`op=enable on=true`）：授权状态 `notDetermined` → 这时才 `requestAuthorization(options: [.alert])`（系统弹「是否允许通知」），结果写日志；`denied` → 保持关闭（页面提示去「系统设置 → 通知」）；已授权 → 打开。不是正常安装的 .app（没有 bundle id / 不在 `.app` 里）时 `UNUserNotificationCenter.current()` 会抛异常，所以先判断 `SysNotifier.supported`，不满足就回报 `available:false`。
 - **发通知**：`UNMutableNotificationContent`（title、body、`threadIdentifier = sid`、`userInfo = {sid, kind}`，**不设 sound**），identifier `ccr.<sid>`（同一会话新的替换旧的），`trigger: nil`。`current == true` 且窗口在前台（`NSApp.isActive && window.isKeyWindow && isVisible && !isMiniaturized && occlusionState.contains(.visible)`）→ 不发（`reason: foreground`）。delegate 的 `willPresent` 返回 `[.banner, .list]`（应用在前台时也显示：页面已判断过不是当前会话才会发）。日志只记开关、授权结果与失败原因，不记通知内容。
 - **点通知**（`didReceive`，默认动作）：`userInfo.sid` 校验后回到主线程 → `showWindow()` → 显示本应用页面且没在加载时 `evaluateJavaScript(ccrOpenSessionScript(sid))`：脚本由 `JSONSerialization` 生成、派发可取消的 `ccr-native-open-session` 事件并返回"页面是否接手"（监听者 `preventDefault`）；页面没接手 / 正在加载 → 记到 `pendingOpen`（60 秒内有效），页面下次 `op=status` 时取走。应用没在运行时点通知会启动应用，delegate 在启动时已设好（开关打开过），同样走 `pendingOpen`。
-- `op=clear`：`removeDeliveredNotifications(withIdentifiers: ["ccr.<sid>"])`（用户打开会话时）。
-- 编译：`import UserNotifications` 由 swiftc 自动链接（`otool -L` 可见 `UserNotifications.framework`），`tools/make_app.sh` / `tools/make_dmg.sh` 的编译命令不用改；`-swift-version 5` 下零警告（正式版与 `-D CCR_SELFTEST` 自测版都编过）。`tests/test_sysnotify.py` 抽出 `// BEGIN ccr-notify-script` … `// END` 一段单独编译，用 JavaScriptCore 核对校验规则与事件脚本，并检查源码规则（`requestAuthorization` 只在 `enable` 里出现一次、没有 `.sound`、handler 的来源校验）。**不启动 GUI、不发通知**。
+- `op=clear`：`removeDeliveredNotifications(withIdentifiers: ["ccr.<sid>"])`（用户打开会话时；只在开关打开着时调用）。
+- **懒接入通知中心与程序坞角标**（2026-12-01，原因见 §12.1「程序坞角标与通知授权」）：UserDefaults `CCRNotifyTouched` 记「本 app 已经因为用户操作接入过通知中心」（`touched = enabled || CCRNotifyTouched`）。`op=enable on=true` 与 `op=badge` 先把它置 true，再调用 UN API；`op=status` 在 `touched == false` 时**不调用任何 UN API**，直接回 `{available:true, enabled:false, auth:"unknown", badge:"unknown"}`，已接入时照旧 `getNotificationSettings`（`badge` = `badgeSetting`：enabled / disabled / notSupported）。所以全新安装、从没点过开关 / 按钮的 app 不接入通知中心，角标直接能用。`setUp` 设 delegate 的条件不变（只看开关），启动时不请求授权、不弹框、不打开任何东西。已经被以前的版本接入过、但键不存在的机器（auth = notDetermined）页面显示 unknown + 按钮，用户点按钮走下面的 notDetermined 分支。
+- **授权**：唯一的 `requestAuthorization` 在 `requestAuth(why:)` 里，申请 `[.alert, .badge]`，只由 `enable`（开关）和 `badge`（按钮）调用；结果写日志，并强制重刷角标。
+- **`op=badge`**（只由用户点按钮触发，每一步写 NativeLog）：`notDetermined` → `requestAuth`（系统弹授权框），**不**把 `enabled`（横幅开关）设成 true——只授权、不发横幅；authorized / provisional 但 `badgeSetting != .enabled` → 先 `requestAuth`（已决定过的不弹框，只为让系统设置里出现「标记应用程序图标」开关），再打开系统设置里本 app 的通知页；已经 enabled → 只强制重刷；`denied` → 直接打开系统设置的通知页。打开系统设置：`NSWorkspace.shared.open(x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<bundle id>)`，打不开时退回 `x-apple.systempreferences:com.apple.preference.notifications`（macOS 12 的「系统偏好设置」先试后者）。回包与 `op=status` 相同。
+- **强制重刷角标**：`AppController.applyBadge(force:)`（`updateTitle` 也走它，平时只在值变了才设）。AppKit 在客户端缓存 `badgeLabel`、值没变就不通知 Dock，所以 force 时先设 `nil` 再设回目标值；目标为 nil 时不折腾。时机：授权结果回来以后（enable / badge 都算）、`op=badge` 发现角标已允许时、`applicationDidBecomeActive`（用户可能刚从系统设置切回来；也顺带补救 Dock 重启后角标丢失）。
+- 编译：`import UserNotifications` 由 swiftc 自动链接（`otool -L` 可见 `UserNotifications.framework`），`tools/make_app.sh` / `tools/make_dmg.sh` 的编译命令不用改；`-swift-version 5` 下零警告（正式版与 `-D CCR_SELFTEST` 自测版都编过）。`tests/test_sysnotify.py` 抽出 `// BEGIN ccr-notify-script` … `// END` 一段单独编译，用 JavaScriptCore 核对校验规则与事件脚本，并检查源码规则（`requestAuthorization` 只出现一次、在 `requestAuth` 里且申请 `[.alert, .badge]`、只由 `enable` / `badge` 调用；`status` 没接入时不碰 UN；`badge` 不动 `enabled`；没有 `.sound`、handler 的来源校验；`applyBadge` 先 nil 再设回、激活时强制重刷）。**不启动 GUI、不发通知**。
 - 待真机确认（原生窗口里）：第一次打开开关时的系统授权框与横幅外观；点横幅回到窗口并打开会话；应用退出后点通知中心里的旧通知能启动应用并打开会话；dmg 内置模式（`local.cc-remote-chat.bundled`，自签名证书签名）下能否授权——UNUserNotificationCenter 要求应用有稳定的签名身份，ad-hoc（tools/make_app.sh）每次重新生成 .app 签名都会变，系统可能把它当成新应用、需要重新允许（与 §14.9 的隐私权限相同）。
 
 
@@ -696,7 +718,7 @@ class AgentLink:
 - **清除**（只认用户操作）：`POST /api/sessions/<sid>/seen {"done_at": <客户端看到的 done_at>}` → `seen_at = max(seen_at, min(done_at, 服务器 done_at))`，只能往前推；用客户端看到的值而不是"现在"，客户端还没渲染出来的新一次完成不会被一起盖掉。`done_at` 必须是数字（否则 400）。`POST /unseen`（右键「标为未读」）→ `seen_at = done_at - 0.001`；从没完成过 → 400。`send_message`、`choose`、`cancel_dialog`、`interrupt`、终端面板 Esc / Ctrl+C 顺手把 `seen_at` 推到当前 `done_at`。
 - **前端**（`static/sessrow.js` 纯函数，app.js 与回放自测共用）：状态优先级 作业已结束 / 错误 / 已退出 / 连接断开 / 启动中 > 待信任目录 / 待处理 > 运行中 / 子代理运行中 > **新回复**（只在本该显示「空闲」时）> 空闲。侧栏行 class：`unread`（浅红底 `--unread-bg*`、实心红点带 3px `--err-soft` 光圈且不闪、标签「新回复」红色加粗、标题 700）、`attn`（待处理 / 待信任目录整行浅琥珀 `--attn-bg*`，实时状态，对话框消失即恢复，与已读无关）。选中行不被选中灰底盖掉：更深一档的同色底 + `inset 3px` 左侧色条。错误行没有底色（只有无光圈的红点 / 红字）。这两种行的第二行文字用 `--text-2`（浅色下 `--text-3` 在选中档的浅红底上只有约 4.3:1）。
 - **一律变红、点一下才清除**：即使正打开着这个会话、窗口在前台，完成时照样变红。清除 = 点侧栏那一行（含已选中的那一行；键盘 Enter 同）、在当前会话的时间线或输入框上 `pointerdown`（拖滚动条不算）、或上面的后端动作。窗口重新获得焦点、滚动、启动时自动选中上次的会话、删除后自动切换都**不**清除。乐观更新：本地记 `localSeen = done_at` 立即重画（迟到的旧 meta 不会让行重新变红），以服务器回推的 meta 为准；失败回滚并 toast。右键菜单：未读 →「标为已读」；有过完成、当前已读 →「标为未读」；没完成过不显示。
-- **窗口标题 / 程序坞角标**：有要你看 / 要你处理的会话时 `document.title = "(n) CC Remote Chat"`，否则 `CC Remote Chat`。n（`sessrow.js badgeCount` / `needsYou`）= 侧栏显示「新回复」的行 + 显示「待处理 / 待信任目录」的行，一个会话最多算 1（2026-11-30 用户需求：待处理也算进「几条信息未处理」）；`/model`、`/effort` 面板（本程序或用户自己打开的，侧栏仍显示「待处理」）不算，与提示音的 `PANEL_KINDS` 同一口径（对话框种类看屏幕帧，没有帧时看 meta.`dialog_kind`），面板压住的新回复照样算 1；连接断开 / 已退出 / 运行中等不算。在 meta 合并的回调与屏幕帧回调（`onScreen`，待处理看屏幕帧里的对话框）里**直接**更新（不放进 rAF：窗口在后台时 rAF 不执行），bootstrap、断线重连、删除会话后也各算一次。原生壳 `updateTitle()`（KVO `webView.title`）解析前缀 `(n) ` → `NSApp.dockTile.badgeLabel`（n > 0 才显示）；窗口标题照常显示含 `(n)` 的页面标题。关窗只是 `orderOut`、页面与 SSE 还活着，角标照常更新。不需要 JS 桥。
+- **窗口标题 / 程序坞角标**：有要你看 / 要你处理的会话时 `document.title = "(n) CC Remote Chat"`，否则 `CC Remote Chat`。n（`sessrow.js badgeCount` / `needsYou`）= 侧栏显示「新回复」的行 + 显示「待处理 / 待信任目录」的行，一个会话最多算 1（2026-11-30 用户需求：待处理也算进「几条信息未处理」）；`/model`、`/effort` 面板（本程序或用户自己打开的，侧栏仍显示「待处理」）不算，与提示音的 `PANEL_KINDS` 同一口径（对话框种类看屏幕帧，没有帧时看 meta.`dialog_kind`），面板压住的新回复照样算 1；连接断开 / 已退出 / 运行中等不算。在 meta 合并的回调与屏幕帧回调（`onScreen`，待处理看屏幕帧里的对话框）里**直接**更新（不放进 rAF：窗口在后台时 rAF 不执行），bootstrap、断线重连、删除会话后也各算一次。原生壳 `updateTitle()`（KVO `webView.title`）解析前缀 `(n) ` → `applyBadge` → `NSApp.dockTile.badgeLabel`（n > 0 才显示；接入过通知中心的 app 还要「系统设置 → 通知 → 标记应用程序图标」打开，见 §12.1 / §14.12）；窗口标题照常显示含 `(n)` 的页面标题。关窗只是 `orderOut`、页面与 SSE 还活着，角标照常更新。不需要 JS 桥。
 
 ### 15.2 项目与聊天（2026-11-28，`static/projects.js`）
 用户需求：「我希望左边这一栏可以做成 project，就是每个文件夹路径算一个 project。」「project 中可以增加聊天，就是在 project 中增加。然后开启新聊天，就是不在 project 中显示。」
@@ -762,3 +784,297 @@ class AgentLink:
 - 已有的服务器会话（以前配置过 host、后来清空）照常显示与操作：侧栏行（`job N`）、项目标题行、会话头都不变（要真正连上需要 host，后端照旧报错）。
 - 即时更新：`applyConfigUI`（bootstrap、SSE `event: config`——设置里保存 / 别的窗口改了 host 都会推）→ `applyServerUI(config)`；历史面板开着时按新的运行位置重新加载。
 - 测试：`tests/test_autoarchive_ui.py::TestServerUI`、回放页第 14n 节（独立 HTML 文档里的显示 / 隐藏与恢复、对话框的禁用 / 提示 / 强制服务器）。
+
+## 16. GPU 监控：服务器 Slurm 作业的显卡实时状态 + 后台空闲提醒（2026-12-02，`ccr/gpumon.py`、`ccr/gpumon_remote.py`、`static/gpumon.js`）
+用户需求：「实时看到服务器上我自己的作业里每张 GPU 的温度、功率、利用率、张量核活跃度、显存、SM 活跃度；侧栏『我的作业』旁边一个 GPU 按钮，右侧显示面板；某张卡空闲超过 20 分钟（可设置）就提醒，面板没开也要提醒；手机远程访问里也能看。」
+
+### 16.0 红线
+- **完全不碰 claude**：不发键、不读写 `~/.claude*`、不改启动参数、不注入环境变量。远端只做只读的 `squeue` 与 `srun … nvidia-smi`，**不写任何文件**（源码经 argv 传，见 16.2）。
+- 只在用户自己的作业里开 `--overlap` 的 step（名字固定 `ccr-gpumon`，只读 nvidia-smi，不加 `--gres`，不挡用户后续的 srun）；程序自己**从不 scancel**，清理全靠「关 stdin → 采样器自己退出 → srun 结束」（16.3）。
+- 测试 / 自测：单测一律 `tools/test.sh`；临时实例用 `/tmp` 下的 `--data-dir` 与别的端口（ssh 控制套接字跟着 data-dir 走，不碰 `~/.cc-remote-chat/`）；真机测试结束后 `squeue --me -h -s -o "%i|%j"` 里没有 `ccr-gpumon`、登录节点 `pgrep -u $USER -af '[c]cr-gpumon-supervisor'` 为空。
+
+### 16.1 实测的远端事实（2026-12-02，Slurm 26.05.1，驱动 590.48.01，H100 80GB HBM3）
+- 登录节点没有 nvidia-smi；`squeue` / `srun` 只在 `bash -lc` 下可用；登录节点 python3 3.10.12，计算节点 `/usr/bin/python3` 3.10.x。
+- `srun --jobid=J --overlap -N n -n n --ntasks-per-node=1 -J ccr-gpumon …` 不加 `--gres` 也能看到、且只看到该作业分到的全部 GPU（cgroup；`CUDA_VISIBLE_DEVICES=0,1,2,3`，dmon / query-gpu 的 index 都是作业内序号 0…n-1）。
+- **计算节点与登录节点的时钟差约 13 秒**（同一时刻登录节点 `time.time()` 比计算节点慢 13 s）。以前「srun 约 14 秒才开始执行」的结论就是跨机器比时间戳得出的误判；本机计时（ssh 起总管为 0）：
+  总管 hello ≈ 0.5 s；squeue + 起 step ≈ 0.6 s；**srun 进入作业 ≈ 1–2 s（偶尔 ≈ 10 s，同一时刻不同节点差别大）**；**首个采样 ≈ 2–4 s 后，首个 GPM 值再晚 ≈ 2–4 s**（dmon 前两轮 GPM 列是 "-"）。
+  实测三次：首个采样 1.8 / 4.0 / 12.5 s，首个张量核值 6.0 / 6.5 / 17.1 s（三个作业：4 卡、1 卡、4 卡）。所以**所有时间戳一律用本机收到的时间**。
+- `nvidia-smi dmon -s pucm -d 2 --gpm-metrics 1,2,3,5,6,7,9,10,11,12,13`：列名行 `# gpu pwr gtemp mtemp sm mem enc dec jpg ofa mclk pclk fb bar1 ccpm gract smutil smocc mmaact dfmat hmmat immat dram fp64 fp32 fp16`，单位行 `# Idx W C C % … GPM:% …`；
+  **约每 44 行重印一次表头**；输出到管道也按行刷新。驱动不认识的 GPM 编号列名是 `id=99`、值恒为 "-"。普通用户能读 GPM（`RmProfilingAdminOnly: 1` 也行），没有 DCGM。
+- `--query-gpu=index,uuid,name,power.limit,memory.total,clocks_event_reasons.active,temperature.gpu.tlimit --format=csv,noheader,nounits` → `0, GPU-…, NVIDIA H100 80GB HBM3, 700.00, 81559, 0x0000000000000004, 47`；
+  旧名 `clocks_throttle_reasons.active` 同样可用；不认识的字段：rc=2、stdout `Field "x" is not a valid field to query.`。
+- `--query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits` 能看到作业里的进程（进程名可能是完整路径，也可能是 setproctitle 改过的名字）。
+- **srun 被 kill -9 时 step 不会自己结束**（任务的 stdin 不会 EOF），所以采样器必须有自己的心跳超时（16.3）。srun 正常结束 / 关 stdin：任务立刻读到 EOF（stdin 默认广播给所有任务）。
+- `squeue -u <用户> -h -t RUNNING -O "JobID:|,State:|,NumNodes:|,NodeList:|,TimeUsed:|,TimeLeft:|,tres-alloc:|,Name:"`：字段后缀 `|`、不填宽度 = 不补空格；Name 放最后（名字里可以有 `|`）。
+  GPU 数取 `tres-alloc` 的 `gres/gpu=N`（没有就把 `gres/gpu:<型号>=N` 加起来）。
+
+### 16.2 架构（`ccr/gpumon_remote.py`）
+```
+本机 GpuMonitor ──一条长连 ssh（remote.ssh_base_argv，复用 ControlMaster）──▶ 登录节点「总管」
+   stdin：{"op":"hb"} 每 15 秒、{"op":"rescan"}        bash -lc 'exec python3 -I -u -c <BOOT> <b64> ccr-gpumon-supervisor <gpm> 2'
+   stdout：JSON 行（固定带 "g" 键）                     ├─ 启动时 + 每 60 秒（rescan 立即）squeue，留 RUNNING 且有 GPU 的作业
+                                                       ├─ 每个作业一个常驻 step：srun … -J ccr-gpumon python3 -I -u -c <BOOT> <b64> ccr-gpumon-sampler <gpm> 2 43200
+                                                       │     采样器：常驻 nvidia-smi dmon（一轮合成一条 JSON）+ 每 15 秒 query-gpu / compute-apps
+                                                       └─ 合流（每行加 "j": jobid）、转发作业列表 / step 启动与退出（带 stderr 尾部）
+```
+- **远端代码只有一份** `REMOTE_SCRIPT`（总管 + 采样器 + 解析纯函数，只用标准库、兼容 python3.6+）。本机导入时 exec 到私有命名空间导出纯函数做单测（与 `ccr/history.py` 同一做法）。
+  传输：`zlib` + `base64` 成一个只含 `[A-Za-z0-9+/=]` 的参数（shlex.quote 不膨胀，ssh 命令约 10 KB），一行引导代码 `BOOT` 解码后 exec；总管把**同一个** b64 原样交给 srun（argv 列表、不经 shell）。不落盘。
+  argv 里的 `ccr-gpumon-supervisor` / `ccr-gpumon-sampler` 是标记，便于 pgrep 核对。
+- **为什么一个总管而不是每作业一条 ssh**：复用连接默认 MaxSessions=10，agent / 历史查询也在用；作业增减由远端自己发现。
+- **为什么常驻 dmon**：srun 进入作业要 1–10 秒，dmon 的 GPM 要两轮之后才有值；常驻采样 2 秒一轮（面板开不开都一样，9 张卡约 1–2 KB/s）。srun **不加 -u**（多任务时 -u 不按行缓冲，可能在行中间交错）；采样器每行自己 flush，每行带 `h`（节点名，多节点区分）。
+- 协议（每行一个 JSON；`bash -lc` 打印的杂讯行一律忽略、计数）：
+  - 采样器：`{"g":"s","h":节点,"t":远端时间,"r":[{index,util,mem_util,power_w,temp_c,mem_temp_c,fb_used_mb,sm_clock_mhz,mem_clock_mhz,sm_active,sm_occupancy,tensor,tensor_hmma,tensor_imma,tensor_dfma,dram,fp16,fp32,fp64}]}`（值为 None 的键省略）；
+    `{"g":"i","h":…,"gpus":[{index,uuid,name,power_limit_w,fb_total_mb,throttle_mask,temp_margin_c}],"procs":[{uuid,pid,name,mem_mb}]}`；`{"g":"w","h":…,"msg":中文}`（告警，只记日志）。
+  - 总管：`{"g":"hello","v":1,"pid","py"}`、`{"g":"jobs","jobs":[{jobid,state,nnodes,nodes,elapsed,left,ngpus,name}]}`、`{"g":"step","j","ev":"start"}` / `{"g":"step","j","ev":"exit","rc","err","ran","retry_in"}`、`{"g":"err","msg"}`（squeue 失败）、`{"g":"bye","why"}`。
+- dmon 解析（`DmonParser`，纯函数）：**按表头列名**映射字段（`gpu→index, pwr→power_w, gtemp→temp_c, mtemp→mem_temp_c, sm→util, mem→mem_util, mclk, pclk, fb→fb_used_mb, smutil→sm_active, smocc→sm_occupancy, mmaact→tensor, hmmat→tensor_hmma, immat→tensor_imma, dfmat→tensor_dfma, dram, fp64/32/16`；不认识的列忽略）；
+  "-" / N/A → None；一轮结束 = 收齐 query-gpu 报的卡数，或同一序号再次出现，或表头重印；数据行比列名多 → 丢弃，少 → 缺的列当没有。
+  注意 `sm` 列 = utilization.gpu（有 kernel 在跑的时间比例，100% ≠ 算力用满），`smutil` 才是 SM 活跃度。
+- 采样器：不支持 `--gpm-metrics`（dmon 一轮都没出就退出）→ 去掉该参数重来（GPM 字段为空，发一条 `w`）；dmon 意外退出 5 秒后重开，连续 5 次失败退出（rc=3）。
+  query-gpu 报不认识的字段 → 按 `QUERY_ALTS` 换旧名（clocks_event_reasons → clocks_throttle_reasons）或去掉该字段重试。
+- 总管：step 退出 → 发 `step exit`（rc、stderr 尾部），退避 60 s → 120 s → 300 s 重开（运行满 10 分钟且出过数 = 重新从 60 s 开始；运行满 12 小时正常退出 = 立即重开）；作业从 squeue 消失 → 关它的 srun。
+
+### 16.3 退出与清理（真机核对过三种场景）
+- 总管：stdin EOF，或 90 秒没收到本机心跳 → 关掉各 srun 的 stdin（采样器读到 EOF 退出、srun 随之结束）→ 5 秒后还在的 SIGTERM → 再 5 秒 SIGKILL → 发 `bye` 退出。SIGTERM 总管本身也走这套清理。SIGPIPE 保持 Python 默认（stdout 断了是 OSError，照样清理）。
+- 采样器：stdin EOF、**60 秒没从 stdin 收到总管的心跳**（总管每 10 秒往每个 srun 的 stdin 写一个换行；兜住 srun / 总管被 kill -9 的情况）、stdout 写失败、运行满 12 小时 → 结束 dmon、退出。
+- 本机：`GpuMonitor.stop()`（app 退出，在关 ssh 复用连接之前）/ 不需要监控 / 设置变了 → 关 ssh 的 stdin，最多等 5 秒，再 killpg。
+- 实测（2026-12-02，三个作业 9 张卡）：① 正常关 stdin：ssh 0.8 秒后退出，之后查 squeue 已无 `ccr-gpumon` step、pgrep 为空；② kill -9 本地 ssh：1 秒内远端全部清理干净；
+  ③ 在登录节点 kill -9 某个作业的 srun：旧 step 在 45 秒时还在、76 秒时已消失（采样器心跳超时），总管 60 秒后重开了新 step；`GpuMonitor.stop()` 耗时 1.7 秒，12 秒后复查干净。
+
+### 16.4 本机后端（`ccr/gpumon.py`）
+- **何时运行**：`config.host` 非空，且（`gpu_idle_alert_min > 0`，或最近 120 秒内有人 `GET /api/gpu`）。否则停掉（关 stdin），state=off、清空数据。fake 模式不 ssh，用 `FakeSource`（16.7）。
+- 后台线程每秒 tick：启停、每 15 秒心跳、看门狗（150 秒没收到任何行 → 杀掉重连）、提醒、fake 出数。`host` / `gpu_gpm` 变了 → 整体重启总管（`POST /api/config` 改了 host / gpu_* 会 poke）。
+  ssh 失败 / 总管退出：退避 5 → 15 → 60 → 300 秒；`state = off|starting|running|error`（starting = 已起 ssh、还没收到 hello），`error` 是给人看的中文（如「ssh 连接失败：…（15 秒后重试）」、「squeue 失败（rc=1）：…」——后者 state 仍是 running）。
+- **数据**：每张卡 key = `<jobid>/<node>/<index>`，最新一条做快照 + 最近 30 分钟历史（util、tensor、sm_active、power_w、temp_c、fb_used_mb）；**时间 = 本机收到的时间**。
+  作业从 squeue 消失 → 删掉作业与卡。作业 `state`：step 启动 → starting（`started_at=null`）；收到第一轮 → running（`started_at` = 那一刻）；step 退出 → error（`error` = 「采样进程退出（rc=…）：stderr 尾部；60 秒后重试」）。
+- **空闲判定**（`IdleTracker`，纯逻辑）：util（dmon 的 sm 列）**60 秒滑动均值 < 5%**（正好 5% 不算）= 空闲；`idle_since` = 窗口里最早样本的时间（不早于开始看到这张卡的时刻：启动前的时间不算）；均值 ≥ 5% → None；
+  数据中断 > 5 分钟 → 不算空闲，数据回来后重新计时；这一轮没有 util → 保持原判定。
+- **提醒**（`collect_alerts`，纯逻辑）：`alert_min = N > 0` 时，`now - idle_since ≥ N 分钟` 且这段空闲还没提醒过的卡，按 (jobid, node) 合并成**一条** Alert；标记已提醒（记住那段空闲的 idle_since；idle_since 变了 = 新的一段）。
+  静音的作业不提醒、不标记（取消静音后照常提醒）、不计数。最近 20 条留在内存；`id` = 毫秒时间戳（同毫秒 +1，单调递增，跨重启也递增）。
+  新 Alert：INFO 日志「GPU 空闲提醒：作业 J（名字）节点 N：GPU 2 已空闲 20 分钟（共 4 张）」；`Notifier.alert_sound("gpu")` 放提示音（与会话提示音同一个声音、同一个总开关 `notify_enabled`，不看 on_done / on_attention；`--no-sound` 只记日志；GPU 提醒自身 60 秒最多响一次）。
+- **静音**：`<data>/gpu.json` `{"muted": {"<jobid>": <最近一次看到该作业（或静音）的时间>}}`（0600，原子写）；squeue 里还在的作业刷新时间（最多一天写一次盘），消失超过 7 天的清理。
+- 线程安全：所有状态在一把锁里；HTTP 线程只拷快照，不阻塞（启动 ssh 在后台线程）。
+
+### 16.5 配置（`config.json`，走现有 `POST /api/config` 与 bootstrap 的 config）
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `gpu_idle_alert_min` | 20 | 0 = 关闭后台空闲提醒（面板仍可手动看，看的时候才采）；否则 5–240 的整数（`gpumon.validate_alert_min`） |
+| `gpu_gpm` | true | 是否采集张量核等 GPM 指标（用户在作业里用 nsys / ncu profiling 时可以关掉，避免抢性能计数器）；关掉时 GPM 字段与历史一律 null |
+
+手机远程口：这两个键可以在手机上改（不在 `MAC_ONLY_CONFIG` 里）；`/api/gpu*` 在远程口都允许（`tests/test_remote_access.py::TestRemoteGpu` 锁定）。
+
+### 16.6 HTTP 接口（字段名固定；所有数值都可能是 null；时间一律 Unix 秒 float）
+- `GET /api/gpu/summary`（前端常驻每 30 秒；**不**算"有人在看"）：`{enabled, state, error, alert_min, idle, alerts}`。
+  `enabled` = config.host 非空（false → 前端隐藏 GPU 按钮与设置）；`idle` = 当前「空闲 ≥ alert_min 分钟、且作业未静音」的卡数（alert_min=0 时为 0）；`alerts` = 最近 20 条，id 升序。
+  `Alert = {id, t, jobid, name, node, gpus: [序号…], ngpus（该作业在该节点上的卡数）, idle_min（这些卡里最短的空闲分钟数）}`。
+- `GET /api/gpu?window=<秒>&since=<t>`（面板打开时每 2 秒；**每次都算"有人在看"**）：summary 的全部字段 + `interval`（2）、`gpm`（= gpu_gpm）、`now`、`jobs`。
+  `window` 60–1800（超出夹到范围内，默认 600；不是数字 → 400）；`since`：只返回 `t > since` 的历史点（仍不早于 now − window）。
+  `jobs[] = {jobid, name, nodes, ngpus, elapsed, left, muted, state: starting|running|error, error, started_at, gpus}`（按 jobid 排序）；
+  `gpus[] = {key, node, index, uuid, name, t, util, mem_util, power_w, power_limit_w, temp_c, mem_temp_c, temp_margin_c, fb_used_mb, fb_total_mb, sm_clock_mhz, mem_clock_mhz, sm_active, sm_occupancy, tensor, tensor_hmma, tensor_imma, tensor_dfma, dram, fp16, fp32, fp64, throttle, procs, idle_since, history}`（按 node、index 排序）；
+  `throttle` = 限速位的英文名列表（`idle / app_clock / sw_power_cap / hw_slowdown / sync_boost / sw_thermal / hw_thermal / hw_power_brake / display_clock`，没数据为 null）；`procs = [{pid, name, mem_mb}]`；
+  `history = {t, util, tensor, sm_active, power_w, temp_c, fb_used_mb}`（等长数组）。`elapsed` / `left` 是 squeue 的原样字符串（每 60 秒更新）。
+- `POST /api/gpu/mute {"jobid","muted"}` → `{"ok":true}`（jobid 用 `remote.validate_jobid`，muted 必须是布尔，否则 400）。
+- `POST /api/gpu/rescan {}` → `{"ok":true}`（立即重查 squeue；监控没在跑则启动，并算一次"有人在看"）。
+- 认证、Origin、错误格式与其它接口相同。`CCRServer` 没有 GpuMonitor（测试桩）时：summary / gpu 照常返回 `enabled=false`，mute / rescan 404。
+
+### 16.7 fake 模式（`app.py --fake`，前端自测用）
+两个假作业：`900001 fake-train`（节点 node01，4 卡：0/1/3 数值随时间起伏，**2 号卡恒 0%、显存 4 MB、没有进程、限速 idle**）和 `900002 fake-eval`（node02，1 卡，起伏）；GPM 字段有值；进程名 `python`。
+启动 3 秒后出数，并一次补齐 10 分钟历史（面板一打开就有曲线）；2 号卡的 `idle_since` 回拨到 (阈值 − 1 分钟)，**约 1 分钟后出现一次提醒**。rescan 立即重发作业列表。测试里用注入的时钟。
+
+### 16.8 前端约定（`static/gpumon.js` 等，详见实现与 `tests/test_gpumon_ui.py`）
+- 入口：侧栏「我的作业」右边的「GPU」按钮（summary.enabled=false 时隐藏，与 `static/serverui.js` 一致）；角标 = summary.idle（>0 时琥珀色），title「服务器作业的 GPU 状态；N 张卡空闲超过 M 分钟」；再点一次 = 关闭面板。
+- 面板在右侧：**独立面板** `aside.pv.gpu-pv`（外观、拖宽度、窄窗口 / 手机全屏覆盖层都复用预览面板的样式；宽度存 localStorage `ccr.gpuW`，变量 `--gpu-w`）。
+  没有做成预览面板里的固定标签：预览面板的标签挂在「当前会话」上（没选会话时打不开），而 GPU 与会话无关。
+  **与预览面板互斥**（app.js 接线）：打开 GPU 面板时预览面板收成右缘胶囊（标签保留）、窄窗口顺带收起侧栏抽屉；预览重新展开（点胶囊 / 打开文件预览 / 「改动」）时 GPU 面板关掉。
+  侧栏拖宽度的 reserve = 停靠的预览面板 + GPU 面板宽度（主区域至少 400 px）。Esc 关闭。
+  打开时每 2 秒 `GET /api/gpu?since=…`（首次不带 since 拿 10 分钟），关闭 / 页面隐藏时停止。
+- 内容：顶部采样间隔、状态（starting「srun 正在进入作业，通常几秒」/ 正常 / 出错 + 原因）、刷新（POST rescan）；每个作业一节（可折叠）：`jobid · 名字 · 节点 · N 卡 · 已运行 · 剩余`、汇总、铃铛 = 静音；
+  每张卡：温度（按 temp_margin_c 变色：<10 红、<20 琥珀）、功率（W / 上限）、显存；活动条 GPU 利用率 / SM 活跃 / 张量核（tooltip 里 HMMA/IMMA/DFMA）/ DRAM / SM 占用率，null 显示「—」；
+  10 分钟迷你曲线（利用率 + 张量核、功率、温度）；限速原因 chip（中文）；进程列表；空闲 chip「空闲 N 分钟」、超过阈值琥珀描边；说明「利用率 = 有 kernel 在跑的时间比例，100% 不代表算力用满；看 SM 活跃和张量核」。
+- 提醒：常驻每 30 秒拉 summary。新 Alert（id > localStorage 里记的；首次加载只建基线；超过 10 分钟的旧 Alert 不提醒；多窗口以 localStorage 去重）→ 页面右上角提示（`.gpu-note`，带「查看」= 打开 GPU 面板并滚到该作业）；原生窗口**不在前台**时再经 `static/sysnotify.js` 发系统通知（`SysNotify.postOther`，sid = `gpu-<jobid>`、标题「GPU 空闲提醒」，跟随用户的系统通知开关；点通知经 `addRoute('gpu-', …)` 打开 GPU 面板并滚到该作业）。正文：单卡「作业 J（名字）：GPU 2 已空闲 20 分钟」，整节点全空闲「4/4 张卡已空闲 20 分钟，训练可能已结束或卡住」。程序坞角标**不**计入 GPU 空闲。
+- 设置弹窗「GPU 监控」一节（enabled=false 时隐藏）：空闲提醒开关 + 分钟数（5–240，关 = 0）、「采集张量核等 GPM 指标」开关（profiling 时可关）、说明提示音跟随提示音总开关。
+- 手机远程：侧栏抽屉里同样有 GPU 按钮，全屏面板、卡片单列；没有系统通知，只有角标和页面内提示；远程专用的 CSS/JS 只放在 export-ignore 的远程专用文件里。
+
+### 16.9 测试
+- `tests/test_gpumon_remote.py`：dmon（真机录屏 `fixtures/gpu/`，已脱敏：节点 node01…、UUID GPU-0000000N-…、作业 / 进程名通用名）含 GPM "-"、表头重印、按列名解析、缺列 / 多列、单卡、未知 GPM 编号；
+  query-gpu（新旧限速字段名、坏字段报错、名字里有逗号、N/A）、compute-apps、squeue（多节点、名字带 |、数组作业、只有型号的 gres、过滤）、限速位解码、命令构造、远端脚本只读；
+  **端到端**：本机用假的 `squeue` / `srun` / `nvidia-smi` 跑总管 + 采样器，核对协议、srun 参数（`--overlap -N 1 -n 1 --ntasks-per-node=1 -J ccr-gpumon`）与关 stdin 后采样器进程全部退出。
+- `tests/test_gpumon.py`：空闲判定（阈值、窗口、中断重新计时）、提醒合并 / 每段一次 / 静音 / 关闭、接口契约字段、历史窗口与增量、GPM 关闭、提示音挂钩、作业消失、step 出错、杂讯、运行条件、ssh 失败退避、静音持久化与 7 天清理、
+  进程启停（本机 python 模拟总管：hello / 杂讯 / rescan / gpm 变了重启 / stop）、fake 模式（约 1 分钟一次提醒）、HTTP 路由（认证、400/404、config poke）。
+
+---
+
+## 17. Codex 任务（codexd）可视化与插话（2026-12-03，`ccr/codextasks.py`、`static/codex.js`、`static/codexdata.js`）
+用户需求：「我在服务器上让 Claude 指挥 Codex 干活，但看不到 Codex 在干什么。希望在 Claude 的聊天里看到 Codex 在干什么活，看到之后能直接给 Codex 输入指令，也要显示 Codex 的模型和 thinking effort。」参考 T3 Code / Orca 的可视化（调研笔记见提交说明）。
+用户决定（2026-12-03）：**只支持 codexd 任务**（`~/slurm_jobs/codexd`，经 `codex app-server` 驱动，有 `run/feed.jsonl`）；旧的 `run_codex.sh`（`codex exec`）任务不显示。用户在界面上发给 Codex 的话由 codexd 写进任务的 `decisions.md`（17.7，codexd 侧改动）。
+
+### 17.0 红线
+- **完全不碰 Claude Code**：不发键、不读写 `~/.claude*`、不改启动参数。Codex 相关的读写都只针对 codexd。
+- **只读这些文件**（agent 侧，`O_NOFOLLOW` 打开、必须是普通文件、有大小上限）：`<CODEXD_HOME>/registry.jsonl`（`CODEXD_HOME` = agent 环境变量 `CODEXD_HOME`，否则 `~/.codexd`），以及登记表里任务目录下的 `run/state.json`、`run/feed.jsonl`。
+  任务目录必须是登记表里出现过的**绝对路径**（不含 `..`）。**绝不读** `~/.codexd/homes/**`（里面的 config.toml 是指向密钥配置的软链接）、`~/.codex/**`、`run/raw/`、任何 `*.config.toml`。
+- **写只经 `codexctl`**，子命令白名单 = `steer`、`queue`、`interrupt`、`answer`、`approve`（2026-12-04，通用版 codexd 的审批，§17.8）；一律带 `--by 用户`；argv 列表、不经 shell、不落临时文件；超时 30 秒。
+  **绝不调用** `wait`（会推进全局 `wait.cursor`，把 Claude 的事件吃掉）、`start`、`resume`、`handoff`、`stop`、`rework`、`ps`、`show`、`watch`、`feeds`。
+  `codexctl` 的位置（2026-12-04 起，`node_agent.codex_find_ctl`）：① `~/.codexd/bin/codexctl`（通用版：指向 `~/.codexd/app/<版本>/codexctl` 的软链接，按链接目标判断——`os.stat` 跟随后必须是可执行的普通文件；本机 agent 的 PATH 被重置成系统默认，所以要显式查）→ ② agent 的 `PATH` 里的 `codexctl`（服务器上是 `~/.local/bin/codexctl` → 原版 `~/slurm_jobs/codexd/codexctl`）→ ③ `~/slurm_jobs/codexd/codexctl`（原版）；都没有 → `can_ctl=false`（只读查看，界面写「没找到 codexctl，只能查看」）。
+  调 codexctl 时的环境 = agent 自己的环境去掉 `CLAUDECODE` 与**所有** `CLAUDE_CODE_` 开头的变量（按前缀删，`node_agent.codex_ctl_env`）。通用版的 `codexctl approve` 在环境里有 `CLAUDECODE`、`CLAUDE_CODE_SESSION_ID` 或 `CLAUDE_CODE_ENTRYPOINT` 时拒绝（退出码 2）——防止 Claude 在 Bash 里替用户批准；本程序照旧把 `CLAUDECODE` 与全部 `CLAUDE_CODE_*` 都去掉。
+- **只由用户操作触发**（点按钮 / 在 Codex 输入框回车）：程序绝不自动插话、绝不自动回答 Codex 的提问（哪怕有推荐选项）。
+  发送前 agent 就地复核：任务仍在登记表里；`answer` 时该问题仍待答（`run/answers/Q<n>.json` 不存在；codexctl 自己也会拒绝已答问题，退出码 3）。`approve` **不做**文件预检（2026-12-04 审查后决定：通用版 codexd 会把审批决定文件挪出任务的 `run/` 目录，防 Codex 在沙箱里自己写文件伪造批准，位置不归本程序管）：已决定 / 已失效只靠 codexctl 自己拒绝（退出码 3 → 409「A<n> 已经决定过或已失效」）；本机后端发送前仍按 feed / state 核对该请求待批（§17.8）。
+- **审批只由用户点击**（2026-12-04）：Codex 要执行命令 / 改文件 / 要权限时，**只有用户**在 Codex 面板的审批卡上点按钮才会调用 `codexctl approve --by 用户`；程序绝不自动批准 / 拒绝（哪怕只有一个选项、哪怕「本会话都批准」过），Claude 和 codexd 驱动也不能代批（codexctl 在 Claude Code 的工具环境里——有 `CLAUDECODE`、`CLAUDE_CODE_SESSION_ID` 或 `CLAUDE_CODE_ENTRYPOINT`——拒绝 approve）。
+- 消息：1–20000 字符；codexctl 把以 `@` 开头的消息当成文件路径，所以以 `@` 开头时前面补一个空格；以 `-` 开头时同样补空格（不依赖 argparse 对 `--` 的处理）。
+- 测试**绝不**用真实的 `~/.codexd`、绝不对真实任务调用 codexctl：本程序的单测用临时 `CODEXD_HOME` + 假 codexctl（记录 argv 的脚本）；通用版 codexd 的契约测试与 fixture 生成脚本用本仓库 `plugins/codex-commander/codexd` 装进临时 HOME 的真 codexctl（§17.6，不起驱动 / 只起假 app-server）；重新生成契约 fixture（§17.6）时，只能在服务器上借 codexd 自己的测试夹具（`tests/test_driver.py` 的 DriverBase：临时 `CODEXD_HOME`、假 app-server，不起真 Codex）跑真 codexctl；服务器上的试点任务（P3b 的 `sol_durfmt` 等）不要碰。
+
+### 17.1 实测的远端事实（2026-12-03，codex-cli 0.171，codexd FEED_VERSION=1；样例见 `fixtures/codex/`，已脱敏）
+- 登记表 `<CODEXD_HOME>/registry.jsonl`：每行 `{"task_id","task_dir","feed","registered_at"}`，追加写；同一 `task_dir` 以**最后一行**为准（以后会多出 `claude_session_ids`，17.7）。
+- `run/feed.jsonl`：每行一条记录，追加写（flock，一次 write 写完整行），`{"v":1,"ts":ISO+08:00 毫秒,"seq":任务内严格递增,"task","round","turn_id","thread_id","actor","kind","text","extra":{…}}`。
+  - `actor`：`commander`（经 codexctl 的操作，`extra.by` = 决定人，默认 `Opus`；用户经本程序发的是 `用户`）、`driver`（驱动）、`codex`（Codex 主线程）、`codex_subagent`（Codex 的子代理线程，`thread_id` ≠ 主线程）。
+  - `kind`（未知的一律当普通信息行显示）：
+    `start / resume / handoff / answer / steer / queue / interrupt / stop / rework`（多为 commander）；
+    `state_change`（`extra.from/to/current`）、`turn_start`（driver：本轮发给 Codex 的输入，`extra.why`；codex_subagent：子线程开始一轮）、`turn_end`（`extra.status/duration_ms/error`）、
+    `agent_message`（`extra.phase` = `commentary` | `final_answer` | null）、`reasoning`（思考摘要，`extra.source` = summary|content；codexd 默认开 `reasoning_summary=detailed`）、
+    `command_start`（text = 命令字符串，`extra.cwd/item_id`）、`command_end`（text = 输出，最多 3000 字符，`extra.command/exit_code/status/duration_ms/output_chars/truncated/item_id`）、
+    `file_change`（text = 「kind path」每行一个，`extra.changes[{path,kind}]`、`extra.diff`（unified diff，最多 3000 字符）、`truncated`）、
+    `tool_call`（`extra.tool` = ask_commander / report_progress / report_done / wait_for_job，`extra.args`…）、`question`（`extra.qid/options/recommend/why/impact/blocking`）、`tool_result`、`deliver`（插话 / 排队消息送达，`extra.via/what`）、
+    `subagent`（`extra.activity/agent_thread_id/agent_path/model/effort` 或 `tool/receiver_thread_ids`）、`token_usage`（`extra.last/total`…）、`compaction`、`error`、`usage_limit`（`extra.reset_at`）、`circuit_open`、`retry`、`warn`、`info`、`done`（`extra.outcome/files_modified`，text = 三句话摘要）、`exit`、`item`（其它 item 的 JSON 摘要）。
+- `run/state.json`（驱动原子写，心跳 `heartbeat_at` 约 30 秒）：`task_id, status（starting|running|waiting_answer|waiting_job|done|blocked|failed|stopped|lost）, round, thread_id, turn_id, model, effort, profile, workdir, current, last_progress,
+  tokens{total,last,context_window}, subthreads[], pending_questions[Q 编号], waiting_job, error{class,message,reset_at}, outcome, summary, files_modified[], started_at, updated_at, last_event_at, heartbeat_at, driver_host, …`（未知字段忽略；时间是带时区的 ISO）。
+- codexctl 的 steer / queue / interrupt / answer 只是往共享盘上的 `run/ctl/`（answer 写 `run/answers/Q<n>.json` + decisions.md）原子写文件，驱动约 0.5 秒轮询一次，**任意节点都能调用**；成功时 stdout「已投放 <路径>」，驱动不在运行时多一行「注意：…要等 codexctl resume 后才会被处理」；退出码 0 成功 / 2 参数或文件错误（stderr「codexctl <子命令>：<原因>」）/ 3 被拒绝（如已回答过）。
+  插话在 Codex **两步之间**才会被读到（正在跑的命令结束后），驱动送达后 feed 里出现 `driver deliver`。
+- 拓扑：Claude、codexd 驱动、本程序的 agent 目前都在同一个 interactive 作业的同一个计算节点；`/mnt/ssd` 是各节点共享的 NFS。
+
+### 17.2 任务与 Claude 会话的关联
+一个 codexd 任务属于某个 app 会话，当且仅当（任一）：
+1. 登记表条目的 `claude_session_ids`（17.7 之后才有）含该 app 会话**用过的任一** claude session id（`/clear`、续接、重启都会换 id；app 会话记住自己用过的 id，最多 20 个，持久化在 sessions.json）；
+2. 该会话的 transcript（主会话 + 全部子代理）里某条 Bash tool_use 的 `input.command` 中出现 `codexctl <子命令> <任务>`（子命令 ∈ start / resume / handoff / steer / queue / answer / interrupt / stop / rework / show），
+   `<任务>` 是登记表里的 `task_id`，或是解析后等于 `task_dir` 的路径（绝对路径；相对路径按该条目的 `cwd` 与命令里前面的 `cd` 解析；`~`、`$HOME` 展开；heredoc 正文里的不算）。
+- 解析顺序（2026-12-03 审查后）：先按路径解析，命中登记表就只用它；没命中且 `<任务>` 是名字时才按 task_id 找——只有一个目录就取它，重名时只取 cwd 下唯一的那个，否则放弃。每条提示最多对应一个任务（防止插话发到别的项目的同名任务）。
+- 第 2 条同时给出**锚点**：哪条 tool_use（主会话或某个子代理里的）启动 / 续接 / 操作过这个任务，前端在那张 Bash 卡片上显示 Codex 任务卡（17.5）。第 1 条命中而第 2 条没命中的任务只出现在托盘和面板里。
+- 只显示 codexd 任务（`run/feed.jsonl` 或 `run/state.json` 存在）；每个会话最多 50 个（最近更新的优先）。
+
+### 17.3 agent（`ccr/node_agent.py`）
+- 会话 watcher 每秒检查本会话关联的任务：`stat` `run/feed.jsonl` 与 `run/state.json`；feed 按字节偏移只读新增的**完整行**（半行留到下次；inode 变了或文件变短 → 从头读，reset）；第一次读只读最后 4 MB（从下一个换行开始，`truncated_head=true`）。
+  state.json 只在 mtime/size 变了时重读（上限 256 KB）。登记表每 5 秒 stat 一次，变了才重读（上限 8 MB）。已结束（done/failed/stopped/blocked）且 10 分钟没变化的任务每 10 秒才 stat 一次。
+- 单条记录裁剪：`text` ≤ 20000 字符、`extra` 里的字符串 ≤ 4000 字符（`diff` ≤ 20000）、单条序列化 ≤ 64 KB（超了只留 actor/kind/seq/ts 和前 2000 字符的 text，`clipped=true`）。
+- 事件：`{"ev":"codex","sid",…,"task_dir","state":{…}|null,"records":[…],"reset":bool,"truncated_head":bool}`（具体字段由实现定，本机 `ccr/codextasks.py` 汇总）。
+- 关联所需信息：本机把从 transcript 里解析出的「任务提示」（17.2 第 2 条的 `<任务>` 原文 + 解析用的 cwd）和该会话用过的 claude session id 列表交给 agent；agent 结合登记表决定要跟的任务目录。
+- 操作 `codex_ctl {task_dir, action, text?, qid?, aid?, decision?}`：按 17.0 复核后执行 codexctl，返回 `{rc, stdout, stderr}`（各截 2000 字符）。`approve` 的 argv = `[codexctl, approve, --by, 用户, <task_dir>, <aid>, <decision>]`，aid 必须匹配 `A[0-9]{1,6}`、decision 匹配 `[A-Za-z][A-Za-z0-9_]{0,39}`（是不是该请求允许的选项由本机后端核对，§17.4）。state.json 多读 `pending_approvals`（§17.8）。
+- 实现（2026-12-03）：`CodexWatcher` 独立线程；事件 `{"ev":"codex","sid","task_dir","task_id","matched","by_session","can_ctl","records","reset","truncated_head","state"}`（`state` 只在变化时非 null；按 300 条 / 2 MB 分批）、不再关联 → `{"ev":"codex","sid","task_dir","removed":true}`；`codex_ctl` 是异步 op（最多 2 个并发），策略拒绝返回 `{status, reason}`（404 / 409 / 503 / 504）；调 codexctl 时去掉环境里的 `CLAUDE_CODE_*` / `CLAUDECODE`，`cwd = CODEXD_HOME`；`op_kill` **不**停止跟踪（claude 退出后清理空壳也会 kill；只要连接还在、会话没删除就继续跟，重连 / 重新附着时给已退出的会话也补发 codex_watch）。登记表读失败（ESTALE、超时、读到内容却一条都解析不出）时保留上一份；任务从关联里消失要连续 3 轮或满 5 秒都不在才发 removed。agent 事件另有 `load`（首次加载 / 从头重读）与 `partial`（同一次读还有后续批次），分批上限 512 KB / 300 条；同一任务被多个会话关联时按 task_dir 共享读取、分别发事件。ctl 复核还要求「按刚读的登记表这个任务仍归这个会话」，登记表读不到 → 503。codexctl 用 `Popen(start_new_session=True)`，超时 killpg 后返回 504。
+- fake 模式（`--fake`，代码在 `ccr/fake_codex.py`，由 node_agent 按路径加载，**不随 agent 源码发到服务器**；`CCR_FAKE_CODEX=0` 关掉、`CCR_FAKE_CODEX_SPEED` 时间缩放、`CCR_FAKE_CODEX_HISTORY=n` 开头先有 n 条演示记录（三者经 `agent_link.fake_env` 带给 fake agent）；fake claude 里输入 `/codex` 会写一条 `codexctl start fake_codex_demo` 的 Bash tool_use 演示锚点）：不读真实文件，fake agent 给每个演示会话一个假任务 `fake_codex_demo`，按时间吐出一套完整的 feed（启动 → 一轮里有思考摘要、说明、两条命令（其中一条 exit 1）、一次文件改动（带 diff）、进度、子代理、token 用量 → 一个阻塞提问（带选项和推荐）进入 waiting_answer）；
+  `codex_ctl` 在 fake 模式下回写相应记录：steer → `commander steer`（by 用户）+ 两秒后 `driver deliver` + Codex 一条回应说明；queue 同理（本轮结束后送达）；interrupt → `turn_end interrupted`；answer → `commander answer` + `tool_result` + 继续干活，最后 `done`（三句话摘要）+ status=done。
+  2026-12-04 起演示流程在提问之前多一次**命令审批**（§17.8）：Codex 说明「想装 hypothesis」→ `approval` A1（`item/commandExecution/requestApproval`，命令 `pip install --user hypothesis`，decisions = accept / acceptForSession / decline / cancel）→ status=waiting_approval、pending_approvals=[A1]；`codex_ctl approve` → `commander approval_decision`（by 用户）→ accept / acceptForSession：跑这条命令再继续；decline：Codex 说明「不装了」再继续；cancel：`turn_end interrupted`；已决定 / 不在待批 → rc 3，非法 decision → rc 2；interrupt 时待批请求记 `approval_decision expired`（by 驱动）。
+
+### 17.4 本机后端（`ccr/codextasks.py` + `ccr/session.py` + `ccr/server.py`）
+- 每个会话一个 Tracker（纯数据，在 `s.lock` 下调用，模式同 `ccr/subagents.py`）：任务 `key` = `sha1(task_dir)` 前 12 位 hex；每个任务最多缓存 5000 条记录 / 8 MB（超了丢最早的，`truncated_head=true`）。
+- 记录原样转发并加 `t`（`ts` 转 Unix 秒 float）。下标是**绝对**的：缓存丢掉最早的记录后下标不重排，`base` = 缓存里最早那条的下标，`total` = 总条数（含已丢掉的）。
+- **摘要（summary）**，字段名固定，取不到为 null：
+  `key, task_id, task_dir, workdir, status, tracking（false = agent 不再跟（连接断开 / 关闭），数据冻结、不判失联）, stale（tracking 为真、status 属于 starting/running/waiting_answer/waiting_job、heartbeat_at 早于 120 秒前，**且**本机已超过 120 秒没收到该任务任何新数据 → true，界面显示「可能失联」；第二个条件防 Mac 与服务器时钟偏差误报）, round, turn_id,
+   model, effort, profile, current, last_progress, tokens{total,last,context_window}, error{class,message,reset_at}, waiting_job, outcome, summary, files_modified[],
+   pending_questions[{qid, question, options[], recommend, why, impact, blocking, from_subagent, asked_at, source（2026-12-04，§17.8）}]（qid 来自 state.pending_questions，内容取 feed 里最新的同 qid 的 question 记录）,
+   pending_approvals[{aid, method, text, command, cwd, reason, changes[{path,kind}], diff, permissions, message, decisions[], thread_id, from_subagent, asked_at}]（§17.8；任务已结束恒为 `[]`）,
+   started_at, updated_at, last_event_at, heartbeat_at（Unix 秒）, subthreads（个数）, total（总条数）, base, gen, truncated_head, can_ctl,
+   anchors[{tool_use_id, agent_id（主会话为 null）, action}], last_seq（缓存里最后一条记录的 feed seq，没有 seq 时 null）, hidden（null 或 {seq, total}，见下）`。
+- SSE（kind=`codex`，进会话的事件缓冲，回放只留每个任务最新的摘要，同子代理）：`{"type":"codex","key","gen","summary","entries":[新记录…],"start":新记录在缓存里的起始下标,"reset":bool}`；任务不再关联 → `{"type":"codex","key","removed":true}`。
+  客户端按 `start` 与本地已有条数发现缺口 / `gen` 变化时用 GET 补齐。**首次加载 / reset 只推最后 50 条**（`codextasks.PUSH_TAIL`，`start = total − 条数`；多批的首次加载只在最后一批推一次），其余由前端打开面板时 GET；增量批次照旧全推。
+- 会话 meta 增加 `codex: {"running": n, "waiting": m, "approvals": k, "attn": {kind, task_id, text}|null}`（approvals / attn 见 §17.8；waiting = 未失联、未结束且（status == waiting_answer 或有待答提问）；running = 未失联、不在等回答且 status ∈ starting/running/waiting_job；没有任务时为 `null`（键不省略，前端合并 meta 才能清掉旧标记）；已结束任务的 pending_questions 恒为 `[]`），侧栏据此显示。
+- HTTP（认证、Origin、错误格式同其它接口；路径按惯例用复数 `/api/sessions/<sid>/…`，下面写的单数 `/api/session/` 是别名；key 必须是 12 位小写 hex）：
+  - `GET /api/session/<sid>/codex` → `{"tasks":[summary…]}`（按 updated_at 倒序）。
+  - `GET /api/session/<sid>/codex/<key>?start=<n>` → `{"summary","entries":[第 n 条起…],"start":n,"gen","more","total","base"}`（一次最多 2000 条，`more:true` 表示还有；`start < base` 时从 base 给）。
+  - `POST /api/session/<sid>/codex/<key>/ctl` `{"action":"steer|queue|interrupt|answer","text":"…","qid":"Q3"}` 或 `{"action":"approve","aid":"A1","decision":"accept"}`（§17.8）：
+    200 `{"ok":true,"message":codexctl stdout 首行,"warning":含「注意」的那行或 null}`；400 参数不对；404 没有这个任务；409 `{"error":"Q3 已经回答过"}`（codexctl rc=3）；503 `{"error":…}`（没有 codexctl / agent 断开）；500 codexctl 失败（stderr 首行，≤500 字符）；409 `上一条操作还没返回`（同一任务的上一条超过 50 秒没返回）；504 codexctl 或 agent 超时（消息可能其实已投放，前端提示看面板确认）。
+    同一任务的操作串行（上一条没返回不发下一条）；不做自动重试。
+  - `POST /api/session/<sid>/codex/<key>/hide` `{"hidden": true|false}`（2026-12-03，用户：「结束了的 Codex 任务一直挂在托盘里删不掉」）：
+    「从托盘列表移除」/ 撤销。**只改本程序自己的显示状态**，绝不删改服务器上 codexd 的任何文件、不调用 codexctl、不发任何 agent 操作。
+    200 `{"ok":true,"hidden":{seq,total}|null}`；400 body 不对；404 没有这个任务（撤销时任务已不在但还记着 → 照样 200）；409 任务还没结束（只允许已结束 = status ∈ done/failed/stopped/blocked/lost，或不再跟踪 tracking=false 的任务，与前端 × 的显示条件一致）。
+    变了就重发该任务的摘要（SSE，所有窗口同步；回放里的最新摘要也带 hidden）。
+- **codex_hidden**（每个会话，`codextasks.Tracker.hidden`，sessions.json 的 `codex_hidden`）：`{task_key: {"seq": 移除时 last_seq, "total": 移除时 total}}`，最多 200 条（超了丢最早移除的），
+  key 必须是 12 位小写 hex，读回时值不合法的丢掉。与任务对象无关：任务 reset（agent 重连后从头重读）、暂时不再关联、app 重启后都还在；摘要的 `hidden` 就是这里的值（原样，是否真的隐藏由前端判断，§17.5）。
+  用 seq 而不用 gen：gen 是本机后端给任务对象的编号，agent 每次重连（首次发送 reset=true）、app 重启都会重新编号，用它会让已移除的任务每次重连后又冒出来；codexd 的 seq 在任务内严格递增、跨重读稳定。
+- 手机远程口：`/api/session/<sid>/codex*` 允许 GET；POST ctl、POST hide 也允许（和发消息一样是用户的主动操作；hide 只改显示）。
+
+### 17.5 前端（`static/codexdata.js` 纯函数 + `static/codex.js`；参考 T3 Code / Orca，见提交说明里的调研笔记）
+- **Claude 时间线里的 Codex 任务卡**：summary.anchors 里的 Bash tool_use（主时间线和子代理抽屉都算）在原工具卡下方多一张卡（原命令仍可展开）：
+  `[Codex 图标 + 状态点]  任务名  模型·effort 胶囊  一行实时动态  计时  ›`；点击打开 Codex 面板。实时动态 = 最近一条未结束命令「正在运行 pytest -q」/ 最近的说明或思考摘要标题 / `current`；结束后换成 `done` 摘要首句或错误。
+- **托盘**：输入框上方，和子代理托盘并排的一个胶囊「Codex · 1 个等你回答 · 2 个在跑」（点的颜色 = 最差状态：等回答琥珀 > 出错红 > 在跑动画 > 完成绿），点开是任务列表（状态、任务名、模型·effort、一行动态 / 提问、年龄），点行打开面板。会话没有 Codex 任务时不显示。
+- **从托盘列表移除**（2026-12-03）：已结束（`statusOf().ended`）或不再跟踪（`frozen`）的任务，托盘行右侧有 ×（title「从列表移除（只是不在这里显示，不影响 Codex 任务本身）」）；
+  在跑 / 等回答 / 可能失联的任务**没有 ×**（免得以为 × 会停止 Codex）。一行 = `div.cx-titem[role=listitem]` 里并列两个按钮：主体 `.cx-tmain`（点了打开面板）与 `.cx-tx`（按钮里不能嵌按钮；两个都能 Tab 到、回车触发）。
+  点 × → `POST …/hide {"hidden":true}` → 托盘不再列它（被移除的正好在 Codex 面板里打开着就关掉面板），右下角 toast「已从 Codex 列表移除「X」…」带「撤销」按钮（7 秒内可点，调同一接口 `hidden:false`；`dialogs.toast` 的第 4 个参数 `{action:{label,onClick}}`，不传时行为不变）。
+  **是否隐藏**由纯函数 `codexdata.isHidden(summary)` 判断：`summary.hidden` 非空，且任务仍是 ended 或 frozen，且（有 seq 时）`last_seq === hidden.seq`（没有 seq 的旧 feed：`total <= hidden.total`）→ 隐藏；
+  否则（有了新记录、feed 被替换使 seq 变小、又跑起来、在问、可能失联）→ 自动重新出现。比较的是记录序号 / 条数，不是时间戳（服务器与本机时钟可能有偏差）。
+  托盘头部文字、列表、`trayModel` 只算没被隐藏的任务，全部隐藏时托盘整体不显示；「Codex 在问」钉卡、侧栏标记、后端 `meta.codex` 不变（它们只算在跑 / 等回答的任务，被隐藏的都已结束）。
+  Claude 时间线里 Bash 卡下方的任务卡**保留**（是历史记录），从那里照常能打开面板；别的窗口移除了当前面板里的任务（SSE 摘要从「没隐藏」变成「隐藏」的那一下）也关掉面板，之后从任务卡打开的不受影响。
+- **Codex 面板**（右侧抽屉，布局与子代理抽屉同一套：宽屏主区让出右侧、窄屏覆盖；与子代理抽屉互斥；Esc 关闭）：
+  - 头部：任务名、模型 │ effort 胶囊（effort 直接写字：low / medium / high / xhigh，已知档位统一小写，其它原样；tooltip 写中文名，如「high（高）」）、状态（中文）+ 计时、上下文用量圆环（tokens.last / context_window，≥80% 黄、≥90% 红）、第几轮、工作目录（可复制）、「在 Claude 里定位」（滚到锚点卡片）。
+  - 正文按轮分段：driver `turn_start` = 分隔线「第 n 轮 · 原因」+ 本轮输入（折叠）；commander 的 start / steer / queue / answer / interrupt = 右对齐气泡，署名「你」（by=用户）或「Claude（by）」，你的插话在送达（之后出现 `driver deliver`）前标「等 Codex 读到」；
+    `agent_message` commentary = 灰色小字说明，final_answer = markdown 气泡；`reasoning` = 可折叠「思考」块，标题取第一个 `**粗体**`；`command_start`+`command_end`（按 item_id 配对）= 命令卡：命令（去掉 `bash -lc '…'` 外壳）、运行中转圈 / 退出码（非 0 红）/ 耗时，输出折叠（显示「已截断」）；
+    `file_change` = 文件列表 + `+n −m`，diff 折叠；`tool_call`（工具全名在 `extra.name`：report_progress / ask_commander / report_done / wait_for_job，`extra.tool` 只是简写）report_progress = 进度行，wait_for_job = 「等作业 …」；`question` = 提问卡（见下）；`subagent` / `codex_subagent` 的记录缩进并标「子代理」；`done` = 完成卡（三句话摘要 + 改动文件）；`error` / `usage_limit` / `circuit_open` 红色系统行；`token_usage` 不成行（只更新圆环）；其它 = 灰色系统行。
+  - 连续的命令 / 文件改动 / 工具调用合成一组「运行了 3 条命令、改了 1 个文件」（规则同 `static/toolgroups.js`）；本轮进行中尾部只显示一行实时动态 +「已运行 2m13s」；本轮结束后整轮折叠成「工作了 3m12s」，只露出最终回答、提问和完成卡（点开看全部）。
+  - **输入框**（`can_ctl` 为真且任务未结束时可用；IME 组字时回车不发送）：Enter = **插话**（steer），⌘Enter = **排队**（queue），按住 ⌘ 时按钮文字实时变；输入框为空且 Codex 在跑时按钮 = **打断本轮**（interrupt；点了显示「正在打断…」直到本轮结束或 15 秒）。
+    任务已结束 / 失联：输入框禁用并说明「任务已结束（状态），要继续请让 Claude 续接」。`can_ctl=false`：说明「服务器上没找到 codexctl，只能查看」。发送成功 toast「已插话：Codex 会在下一步之间读到」/「已排队：本轮结束后发给 Codex」，有 warning 就显示 warning；失败显示错误。
+  - **提问**：有待答提问时，面板输入框上方是提问卡（问题、选项按钮（推荐的标「推荐」）、理由 / 影响、阻塞与否、「自己写答案」= 输入框进入「回答 Q1」模式，Enter 发 answer）；
+    同时 Claude 主输入框上方钉一张小卡「Codex 任务 X 在问：……  [去回答]」。已被回答的提问显示「你回答了：…」/「Claude（Opus）回答了：…」（feed 里的 commander answer 记录）。
+  - **审批**（2026-12-04，§17.8）：有待批请求时提问卡之前是审批卡；Claude 输入框上方的钉卡优先显示「Codex 任务 X 等你批准：……  [去处理]」。
+  - 侧栏：会话 meta.codex.approvals > 0 时显示琥珀「Codex 等你审批」（优先于「在问」），否则 meta.codex.waiting > 0 时该会话行显示琥珀「Codex 在问」标记；running > 0 时显示小的 Codex 在跑标记（不影响现有排序和「在干活」判断）。
+- 实现时的取舍（2026-12-03）：整轮折叠后**你和 Claude 发给 Codex 的气泡仍然显示**（用户最关心自己说了什么、送达没有）；托盘叠在子代理托盘下面、默认收起（并排会挤输入框）；提问卡的选项按钮点一下就发送（仍是用户点击，推荐项只加标签、绝不自动发）；失联（stale）的任务算「可能失联」（红），不算在跑；driver 的 info 记录不进分组；`turn_end` 的 actor 是 codex；插话「已送达」按 `driver deliver` 先后顺序匹配（deliver 记录没有带被送达消息的 seq，等 17.7 补）；焦点在 Codex 输入框里时 Ctrl+B / Ctrl+X 和弦不发给 claude 终端。
+- 回放自测页（`static/dev/fixture.html`）继续全部通过；新增纯函数在 `tests/test_codex_ui.py`（node）里测。
+
+### 17.6 测试
+- `tests/test_codex.py`：登记表 / feed / state 解析（`fixtures/codex/` 真实样例：一个完成的任务、一个在等回答的任务）、增量读（半行、文件替换、截短、只读末尾 4 MB）、裁剪、关联规则（session id、`codexctl` 命令解析：cd、相对路径、`~`、heredoc 不算、变量放弃）、摘要字段、SSE 事件与回放、HTTP 路由（400/404/409/503）、
+  ctl 用假 codexctl（核对 argv = `[codexctl, <action>, --by, 用户, <task_dir>, …]`、`@`/`-` 开头补空格、白名单之外的动作拒绝、超时）、红线（不读 homes/、不跟随软链接、不调用 wait 等）、fake 模式整套流程。
+  从托盘列表移除：`TrackerTests.test_hidden`（只允许已结束 / 不再跟踪、seq + total、reset / removed 后仍记着、持久化格式校验与 200 条上限）、`SessionCodexTests.test_hide`（不发 agent 操作、SSE 与回放带 hidden、重复移除不重发、409 / 404 / 400、重启 SessionManager 后仍在、撤销、坏数据丢掉）、`ServerCodexApiTests.test_hide_route`（复数 / 单数别名、400 / 404 / 405 / 409 / 401）、`tests/test_remote_access.py` 放行。
+- `tests/test_codex_ui.py`：codexdata.js 的纯函数（状态文案与优先级、effort 文字、命令外壳剥离、配对与分组、整轮折叠、实时动态、提问状态、插话「等 Codex 读到」判定、计时格式；
+  `isHidden` 各分支（新记录、feed 被替换、gen 变了仍隐藏、只读了末尾仍隐藏、又跑起来、在问、失联、不再跟踪、没有 seq 时按条数）与 trayModel 只算没隐藏的任务）。
+- 与真的**通用版** codexd 的契约（§17.8）：`fixtures/codex/generic_link/`（registry.jsonl、feed.jsonl、state.json、snapshots.json = A1 / A2 待批与 Q1 / Q2 待答时的 state 和当时 feed 的最后 seq、ctl_log.json = 本程序发的 codexctl 调用与结果）
+  由 `python3 tools/gen_codex_generic_fixture.py` 重新生成（约 5 秒，可重复运行）：用 `plugins/codex-commander/codexd` 自己的 `install.sh` 装进临时 `HOME/.codexd`，真驱动 + codexd 自带的假 app-server（`tests/fake_appserver.py` 剧本），
+  临时 HOME / CODEXD_HOME / CODEX_HOME / TMPDIR，macOS 上整个脚本在 sandbox-exec 里跑（禁止读写真实 `~/.codex`、`~/.codexd`，禁止写 `~/.claude`、`~/.claude.json`），不起真 Codex；产物脱敏（临时目录 → `/home/user`，主机名 / 用户名换掉，写出前扫描）。
+  场景：Claude 会话 X（`CLAUDECODE=1`、`CLAUDE_CODE_SESSION_ID`）`codexctl start` → 命令审批 A1：先用带 CLAUDE 变量的环境调 approve（rc 2）→ 按本程序的 argv + `codex_ctl_env` 批准（rc 0）→ 再批（rc 3）→ 改文件审批 A2 → 用户打断（A2 失效，actor=driver）→ 用户排队 →
+  requestUserInput 提问 Q1（用户答）→ ask_commander 提问 Q2（Claude 答）→ 用户插话（`-` 开头）→ done。codexd 改字段时重跑脚本再看测试。
+  `RealGenericCodexdContractTests`（登记表 claude_session_ids 关联、两种 actor 的决定、expired、question 的 source、各快照的 pending_approvals / pending_questions、meta.codex 计数里 waiting_approval 算等你不算在跑、ctl_outcome 对 stdout 后缀与 rc 3）、
+  `RealGenericCodexctlApproveTests`（用 install.sh 装进临时 HOME 的真 codexctl：codex_find_ctl / codexd_info 认出安装布局；真驱动 + 假 app-server 剧本出两个命令审批，codex_ctl_argv + codex_ctl_env 第一次 rc 0、再批 rc 3、带 CLAUDE 变量时 rc 2、非法决定 rc 2；只经 codexctl 与 state / feed 观察，不依赖请求 / 决定文件的位置）、
+  `tests/test_codex_ui.py::TestApprovals.test_real_generic_codexd_feed`（审批卡 / 时间线文案、「你批准了」/「已失效」、Codex 提问标签、默认 by Claude、插话 / 排队按 extra.files 已送达）。没有 `plugins/codex-commander/codexd` 时（如开源导出不带插件）真 codexctl 那组跳过。
+- 通用版 codexd / 审批 / 设置（§17.8）：`tests/test_codex_approval.py`、`tests/test_codex.py`（含 approve 的整套 fake 流程、拒绝与打断）、`tests/test_codex_ui.py::TestApprovals`、`tests/test_remote_access.py`（approve 与 GET codex/setup 放行）。
+- 与真 codexd 的契约：`fixtures/codex/ccr_link/` 是用真 `codexctl` + 真 `codex_drive.py` + codexd 自带的假 app-server、临时 `CODEXD_HOME` 跑出来的任务（已脱敏；会话 X 执行 start 与指挥者插话、会话 Y 执行 show，再用本程序的 argv 发 `-` 开头的用户插话、`@` 开头的用户排队），`RealCodexdContractTests` / `test_real_codexd_feed_delivery` 锁定登记表合并的 `claude_session_ids`、commander 记录的 `file` / `decision_id`、deliver 的 `extra.files`。codexd 改字段时先在服务器上重跑同样的场景、更新这份 fixture。
+
+### 17.7 codexd 侧配合（2026-12-03 已上线：codexd `plan.md` R10，报告 `~/tasks/codex_driver_20261203/p5_ccr_link/report.md`；本程序不依赖它也能工作）
+1. `codexctl` 的任何子命令带任务时，若环境变量 `CLAUDE_CODE_SESSION_ID`（Claude Code 的 Bash 工具环境里有，子代理里也是父会话 id）是 UUID，就并进该任务的 `claude_session_ids`：在登记表追加一行（合并后的完整列表）；codexctl 写的 feed 记录 `extra.claude_session_id`。
+2. `steer` / `queue` / `interrupt` 带 `--by 用户` 时：decisions.md 追加 `U<k> [第 r 轮 用户插话|用户排队|用户打断] <消息前 300 字>`（flock，与 D/S 条目同一套编号规则之外单独编号）；驱动送给 Codex 时前缀「[用户插话] 」/「[用户排队消息] 」，protocol.md 说明「以 [用户…] 开头的是用户本人的话，优先于指挥者」。
+3. 驱动写的 `deliver` 记录在 `extra.files` 里带上送达的控制文件名（`steer-….md` / `queue-….md`，与 codexctl 写的 commander steer / queue 记录的 `extra.file` 对应），前端据此精确标「已送达」（没有这个字段时按先后顺序匹配）。
+
+实际实现（codexd 侧）：
+- 会话 id 取自 `CLAUDE_CODE_SESSION_ID`，必须是 UUID，统一小写；`codexctl wait` 的监督循环（自动续接 / 交接 / 标失联）不记。已记过的 id 不再追加行。
+- `--by 用户` 的控制文件名带 `-user` 后缀（`steer-<时间>-user.md` / `queue-<时间>-user.md`），驱动据此加「[用户插话] 」/「[用户排队消息] 」前缀，不再叠加「[指挥者…] 」；commander 记录的 `extra.decision_id` = `U<k>`。本程序发的消息以 `@` / `-` 开头时补的那个空格，驱动送达前与写 U 条目前都会去掉。
+- protocol.md 的说明：「[用户插话]」「[用户排队消息]」开头的是用户本人的话，优先于指挥者，与 task.md 冲突时按用户的话做，插话以最新一条为准，这两点在汇报里注明（只对新开的 Codex 会话生效，续接的旧会话没有这条）。
+- 排队送达是 `log_kind: queue` 的 deliver 记录，每个控制文件一条，`extra.files` 只有一个文件名。
+
+### 17.8 通用版 codexd：本机会话、审批、设置（2026-12-04，`ccr/codexsetup.py`、`static/codexsetup.js`）
+用户需求：codexd 做成通用版（Claude Code 插件 `codex-commander`，本机 Mac 和服务器都能装），本机会话里 Claude 指挥 Codex 时同样能看、能插话；Codex 的沙箱与审批**跟随用户自己的 Codex 配置**，Codex 需要批准时由**用户在 CC Remote Chat 的 Codex 面板里点**——Claude 和驱动都不能代批。服务器上原版 codexd（`~/slurm_jobs/codexd`）保留，两种都要认。
+- **两种 codexd**（契约见 §17.1，FEED_VERSION=1 不变）：通用版装在 `~/.codexd/app/<版本>/`，`~/.codexd/bin/codexctl` 是指向 `~/.codexd/app/<版本>/codexctl` 的软链接，`CODEXD_HOME` 默认 `~/.codexd`；原版没有审批记录。codexctl 的查找顺序见 §17.0。
+- **本机会话**：本机 agent 与服务器 agent 是同一份代码，CodexWatcher / codex_ctl 照常工作；本机 agent 的环境走 `agent_link.local_env()` 白名单，PATH = 系统默认、**不带** `CODEXD_HOME`，所以本机只认默认的 `~/.codexd`（自定义 `CODEXD_HOME` 的本机安装看不到）。
+  装好的 codexctl 是个 sh 薄封装：用安装时固定的 python3（`app/<版本>/python.path` 里的绝对路径，不靠调用方 PATH），没设 `CODEXD_HOME` 时按自己的安装位置推出来——所以本机 agent 用系统 PATH 调它没问题。
+- **审批的 feed / state**（codexd 写，本程序只读）：
+  - 请求：`{"actor":"codex","kind":"approval","text":"Codex 想运行命令：…","extra":{"aid":"A<n>","method":…,"command"?,"cwd"?,"reason"?,"changes"?:[{"path","kind"}],"diff"?,"permissions"?,"message"?,"approval_kind"?,"decisions":[…],"item_id"?,"thread_id","from_subagent"?:true}}`。
+    实测（2026-12-04，`fixtures/codex/generic_link`）：子代理线程的请求 actor 仍是 `codex`，只多 `from_subagent:true`（主线程的不写这个键 → 本程序当 false）；空值的键不写；
+    命令审批多 `approval_kind`（`command`，0.171 还可能是 `humanCommand` / `writeStdin`；本程序按 method 分类，不依赖它）；`decisions` 是**该请求**可选的决定——命令 / 文件审批是 accept / acceptForSession / decline / cancel 的子集，0.171 带 `availableDecisions` 时按它收窄，要填字段的 MCP elicitation 只有 decline / cancel；本程序的按钮只按 decisions 生成。
+  - 决定：用户的 `{"actor":"commander","kind":"approval_decision","text":"A1 accept","extra":{"aid","decision","by":"用户","decision_id":"U<n>"}}`（codexctl approve 写，同时 decisions.md 记 U 条目）；
+    失效 `{"actor":"driver","kind":"approval_decision","extra":{"aid","decision":"expired","by":"驱动","reason"}}`（Codex 撤回 / 本轮结束或被打断 / 驱动重启 / stop）。本程序不看 actor，只看 kind + `extra.aid`；有决定（含失效）的请求一律不再待批。
+  - state.json：`pending_approvals:["A1",…]`，有待批时 `status:"waiting_approval"`（codexd 把它算作「活动」状态；本程序算「等你」，见下）；
+    `requestUserInput` 以 `kind:"question"` + `extra.source:"requestUserInput"`（另有 `header`、`option_details`、`is_other`、`is_secret`）出现，答案仍用 `codexctl answer`；ask_commander 的提问没有 `source`。
+  - `codexctl approve` 成功：退出码 0，stdout「已投放 <决定文件路径>，记为 decisions.md U<n>」（决定文件的位置是 codexd 的内部细节，本程序不读也不预检；只取首行当消息，toast 不显示它）；已决定 / 已失效 3；决定不在可选范围、`--by` 不是用户、环境里有 `CLAUDECODE` / `CLAUDE_CODE_SESSION_ID` / `CLAUDE_CODE_ENTRYPOINT` 时 2。
+  - 默认 `--by`：通用版 `Claude`，原版 `Opus`；前端 `byLabel` 把 `Claude` 显示成「Claude」（不写成「Claude（Claude）」）。
+- **后端**（`codextasks.Task`）：`pending_approvals()` = state 的列表去掉 feed 里已有决定的（审批编号任务内唯一、决定不可改，所以不比较时间——state 的 updated_at 只到秒）；state 没有这个字段、或 status=waiting_approval 而列表为空时按 feed（有请求没决定）推；任务已结束恒为 `[]`。每条 `{aid, method, text, command, cwd, reason, changes, diff, permissions, message, decisions（只留合法名字）, thread_id, from_subagent, asked_at}`（字段固定，取不到为 null）。
+  摘要的 `pending_questions` 每项多一个 `source`（`"requestUserInput"` 或 null）。通知正文里的命令去掉 `bash -lc '…'` 外壳（`codextasks.strip_shell`，与前端 `stripShell` 一致）。
+  `waiting_approval` 属于「未结束」；`meta.codex.approvals` = 待批请求数（未失联、未结束的任务），`waiting` 也包含等审批；`meta.codex.attn` = 最早的一条待处理（审批优先）`{kind:"approval"|"question", task_id, text}`。
+- **ctl `approve`**：`POST …/codex/<key>/ctl {"action":"approve","aid":"A1","decision":"accept"}`。后端核对：aid 格式；该请求此刻待批（已决定 / 已失效 → 409「A1 已经决定过或已失效」，不认识 → 404）；decision 必须在**该请求**的 decisions 里（否则 400）；
+  agent 只复核登记表与会话关联，不预检决定文件（见 §17.0）；codexctl 退出码 3 → 409、2 → 500。成功 toast「已批准 A1：…」。手机远程口放行（用户的主动操作）。
+- **前端**：
+  - 状态 `waiting_approval` 显示「等你审批」（琥珀，与「等回答」同级，排在最前）；托盘「N 个等你审批」；实时动态「等你批准：…」。
+  - 面板输入框上方（提问卡之前）是**审批卡**：标题按 method（要执行命令 / 要改文件 / 要权限 / MCP 要你确认 / 其它原样）+ A 编号、命令（`bash -lc` 外壳剥掉）与 cwd、文件列表 + diff 折叠、permissions（JSON）、MCP message、理由；按钮由 `codexdata.approvalButtons(decisions)` 生成：accept=批准（主按钮）、acceptForSession=本会话都批准、decline=拒绝、cancel=拒绝并打断本轮（红框），未知值原样显示；去重；**只由用户点击发送，绝不自动发**（只有一个选项也一样；键盘长按的重复事件忽略）。卡片底部写「只有你能批准：Claude 和驱动都不会替你点」。
+  - 时间线里的审批行：「Codex 要执行命令 A1」+ 一行内容 + 结果「等你批准（在下方的审批卡里处理）」/「你批准了」/「你拒绝了」/「Claude（by）批准了」/「已失效」（决定记录先到也能对上）。
+  - Claude 输入框上方的钉卡优先显示审批：「Codex 任务 X 等你批准：…  [去处理]」（琥珀，点了打开面板并滚到那张审批卡）；侧栏行「Codex 等你审批」（琥珀，优先于「Codex 在问」）。
+- **Codex 自动审查与沙箱 / 审批策略**（真 Codex 冒烟后补，2026-12-04）：
+  - feed：用户自己的 Codex 配置里 `approvals_reviewer = auto_review` 时，越权操作由 Codex 自带的自动审查直接批准 / 拒绝，驱动收不到 requestApproval，只记 `{"actor":"codex"|"codex_subagent","kind":"auto_review","text":"自动审查已批准：运行 …","extra":{"status":"inProgress|approved|denied|timedOut|aborted|…","command"?,"changes"?:[{"path","kind"?}],"target"?,"protocol"?,"tool"?,"permissions"?,"reason"?,"process_id"?,"cwd"?,"rationale"?,"risk"?,"user_authorization"?,"action_type"?,"review_id"?,"item_id"?,"thread_id","decision_source"?}}`（item/autoApprovalReview/started 与 completed 各一条，同一个 `review_id`；两条通知在 Codex 0.163 / 0.171 都标 [UNSTABLE]，驱动解析失败只记 `status:"unknown"`，本程序显示「Codex 自动审查（unknown）」）。
+  - 面板时间线（`codexdata.reviewInfo` + `codex.js reviewEl`）：一行系统记录，同一 `review_id`（没有就 `item_id`）的 started → completed 合成同一行；文字「Codex 自动审查已批准：<做什么>」（做什么 = 驱动 text 冒号后面的部分，没有就按 command / changes 拼）；批准 = 中性色 + 绿色盾牌图标，拒绝 = 红底「已拒绝」，超时 / 中止 = 黄，审查中 = 转圈，未知状态原样写在括号里。有细节时整行可点、展开 理由 / 风险（low/medium/high/critical → 低/中/高/严重，后附原值）/ 命令 / 文件 / 网络 / 工具 / 申请理由 / 权限 / 目录 / 用户授权。一轮结束后批准的跟工作过程一起折叠（折叠行写「自动审查 N 次」），**被拒绝的仍露出来**。auto_review **不算待处理**：不进 pending_approvals、不改状态 / 计数 / 托盘 / 侧栏，不响提示音、不发系统通知。
+  - state.json 的设置分两组（键名照 codexd）：**实际生效值** `effective_sandbox`（如 `readOnly` / `workspaceWrite`）/ `effective_network_access`（bool）/ `effective_approval_policy`（granular 对象存成紧凑 JSON）/ `effective_approvals_reviewer`——驱动每次开 / 续接会话时按 thread/start、thread/resume 的响应重写；**显式指定值** `sandbox` / `approval_policy` / `approvals_reviewer`——只有用户 `codexctl start --sandbox/--approval/--approvals-reviewer` 显式给了才有（没给 = 沿用 Codex 配置）。agent 原样转发这七项（`CODEX_STATE_KEYS`）；摘要（`codextasks.policy_fields`）用同样的键名给出（字符串 ≤100 字；对象 / JSON 取 `type` 或第一个键名，如 `granular`；network_access 只认 bool），没有就是 null。原版 codexd 没有这些字段 → 全是 null。
+  - 面板头部 chip（`codexdata.policyChip`）：**只看 effective_***（没有就不显示，包括只有指定值、驱动还没开会话的时候和原版 codexd）。盾牌图标 +「沙箱 · 审批 · 审查者」的中文名，如「工作区可写 · 需要时请求 · 自动审查」；沙箱 readOnly / workspaceWrite / dangerFullAccess / externalSandbox（连字符写法同）= 只读 / 工作区可写 / 完全访问 / 外部沙箱，审批 untrusted / on-failure / on-request / never / granular = 不信任时请求 / 失败时请求 / 需要时请求 / 从不请求 / 细粒度，审查者 user / auto_review = 你审批 / 自动审查；不认识的值原样显示；只显示有值的项。tooltip 写原值（「实际生效（Codex 返回）」+ 沙箱 / 审批策略 / 审批者 / 联网：允许 | 不允许）与「启动时指定：…」或「启动时没有指定，沿用你的 Codex 配置」。fake 演示（§17.6）的 state 带 effective_* 演示这个 chip（工作区可写 · 需要时请求 · 你审批）。
+- **待处理**（§12 / §12.1 / §15）：「Codex 等你审批」与「Codex 在问」都算该会话需要你处理——侧栏待处理行、窗口标题 / 程序坞角标计数（`sessrow.needsYou` 看 `meta.codex.waiting/approvals`，Claude 已退出也算）、提示音（`Notifier.codex_attention`：与「需要操作」同一个声音、同一组开关和全局间隔；审批 0.8 秒确认，提问等 15 秒仍没被回答才响——Claude 通常会先答）、系统通知（后端确认后记 `attn_at` + `meta.attn_kind="codex"`，通知正文「Codex 等你审批（任务）：…」/「Codex 在问（任务）：…」）。同一个 A<n> / Q<n> 只提醒一次；首次加载 / reset 时已有的待处理当基线，不响。
+- **防休眠**：本机会话的 Codex 在跑算在干活，服务器的不算（§12.2）。
+- **设置「Codex 协作」**（`static/codexsetup.js`，设置弹窗里自动归档之后）：说明 + 折叠的「安装状态与安装说明」。**第一次展开时**才 `GET /api/codex/setup?where=local|server`（host 为空时只有本机），不轮询，有「重新检查」。
+  - 后端 `ccr/codexsetup.py`（只读，同一份 SCRIPT：本机在进程里调用，服务器经 ssh `python3 -I -`）：codexd 只 lstat / readlink `~/.codexd/bin/codexctl`（**不执行**）→ 指向 `app/<版本>/codexctl` 的软链接、或至少有 `~/.codexd/app/` → `{kind:"generic", version: 链接目标里的版本或 null, broken}`，其它形式的 `~/.codexd/bin/codexctl` 当原版；没有就看原版 `~/slurm_jobs/codexd/codexctl` 可执行 → `{kind:"original"}`；都没有 → `{kind:"none"}`（显示「通用版 X」/「原版」/「未安装」）。
+    Codex CLI：在登录交互 shell 里跑一次 `codex --version`（本机 = 用户的 $SHELL `-l -i -c`、环境同本机会话；服务器 = `bash -l -i -c`），stdin=/dev/null、新进程组、10 秒超时整组杀掉 → `{found, version, error}`。fake 模式用 fake HOME、不运行 codex（演示值）。手机远程口放行这个 GET。
+  - 安装说明：三条在 claude 里输入的命令（`codexdata.INSTALL_STEPS`），每条有「复制」按钮（`copyText`；测试里换成桩，绝不碰真剪贴板）。本程序**不读** `~/.claude` 下的插件信息、**不替用户执行**这些命令。

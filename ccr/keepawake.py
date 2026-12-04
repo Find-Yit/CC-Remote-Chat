@@ -2,7 +2,8 @@
 
 - 「在干活」与侧栏一致（SPEC §15）：meta.working = 主会话 busy，或主会话已回复完但子代理还在跑；等审批 / 等回答
   （waiting / trust）、启动中、已退出、出错、连接断开（link down / ended，侧栏显示「连接断开」/「作业已结束」）都不算。
-  本机会话与服务器会话都算（服务器会话在跑时 Mac 睡着了，ssh 会断）。
+  本机会话与服务器会话都算（服务器会话在跑时 Mac 睡着了，ssh 会断）。本机会话有在跑的 Codex 任务（meta.codex.running > 0）
+  也算（Codex 在这台 Mac 上干活，SPEC §17.8）；服务器会话的 Codex 不算。
 - 做法：本地后端运行 `/usr/bin/caffeinate -i -w <后端 pid>`（argv、不经 shell、新会话、stdin/stdout/stderr 都是 /dev/null）。
   -i = 阻止**空闲**系统睡眠（合上盖子、手动睡眠照样会睡；显示器照常熄灭）；-w = 后端退出（哪怕被 kill -9）时 caffeinate
   自己结束。放开时结束该进程；后端正常退出时 stop() 一并结束。
@@ -31,8 +32,23 @@ WORK_STATES = ("busy", "idle")         # meta.working 只会在这两种状态�
 DOWN_LINKS = ("down", "ended")         # 侧栏显示「连接断开」/「作业已结束」：不算在干活
 
 
+LOCAL_JOBID = "local"                   # 与 ccr.remote.LOCAL_JOBID 相同（本机会话）
+
+
+def local_codex_running(meta) -> bool:
+    """本机会话有在跑的 Codex 任务（meta.codex.running > 0，SPEC §17.8）：Codex 在这台 Mac 上干活，睡着了它也停。
+    服务器会话的 Codex 跑在服务器上，不算；连接断开 / 作业已结束（数据冻结、不再计数）也不算。"""
+    if not isinstance(meta, dict) or meta.get("jobid") != LOCAL_JOBID or meta.get("link") in DOWN_LINKS:
+        return False
+    c = meta.get("codex")
+    n = c.get("running") if isinstance(c, dict) else None
+    return isinstance(n, int) and not isinstance(n, bool) and n > 0
+
+
 def is_working(meta) -> bool:
-    """这个会话是否算「在干活」（与侧栏一致，见模块说明）。"""
+    """这个会话是否算「在干活」（与侧栏一致，见模块说明；本机会话另算在跑的 Codex 任务）。"""
+    if local_codex_running(meta):
+        return True
     if not isinstance(meta, dict) or meta.get("working") is not True:
         return False
     if meta.get("state") not in WORK_STATES:

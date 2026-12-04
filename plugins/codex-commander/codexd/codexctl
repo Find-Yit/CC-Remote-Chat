@@ -1,0 +1,32 @@
+#!/bin/sh
+# codexctl 薄封装：解析自身真实位置（~/.codexd/bin/codexctl 是指向 ~/.codexd/app/<版本>/codexctl 的软链接），
+# 用安装时选定的 python3（绝对路径，记在同目录 python.path）运行 codexctl.py；驱动也由同一个解释器拉起。
+# 装好的副本绝不退回 PATH 里的 python3：调用方（例如 CC Remote Chat 的本机 agent）的 PATH 可能只有系统目录，
+# 而 macOS 没装命令行工具时 /usr/bin/python3 是会弹安装窗口的占位程序。macOS / Linux 通用，不依赖 readlink -f。
+src=$0
+case $src in */*) ;; *) src=./$src ;; esac
+while [ -L "$src" ]; do
+  dir=$(cd -P "${src%/*}" && pwd)
+  src=$(readlink "$src")
+  case $src in /*) ;; *) src=$dir/$src ;; esac
+done
+D=$(cd -P "${src%/*}" && pwd)
+P=${D%/*}
+if [ "${P##*/}" = app ]; then
+  # 装好的副本：$CODEXD_HOME/app/<版本>/codexctl。没设 CODEXD_HOME 时按安装位置推出来（装在别处也能直接用）
+  if [ -z "${CODEXD_HOME:-}" ]; then
+    CODEXD_HOME=${P%/*}
+    export CODEXD_HOME
+  fi
+  PY=${CODEXD_PYTHON:-}
+  if [ -z "$PY" ] && [ -f "$D/python.path" ]; then IFS= read -r PY < "$D/python.path"; fi
+  case $PY in /*) ;; *) PY= ;; esac
+  if [ -z "$PY" ] || [ ! -x "$PY" ]; then
+    echo "codexctl：安装时选定的 python3（${PY:-未记录}）不可用，请重新运行 /codex-commander:setup（或 sh install.sh）" >&2
+    exit 2
+  fi
+else
+  # 源码目录里直接运行（开发 / 测试）
+  PY=${CODEXD_PYTHON:-python3}
+fi
+exec "$PY" "$D/codexctl.py" "$@"

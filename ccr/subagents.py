@@ -162,6 +162,15 @@ def _int(v) -> Optional[int]:
         return None
 
 
+_BG_SUMMARY_RE = re.compile(r'^Background (?:command|bash|shell)\s+"', re.I)
+
+
+def is_bg_command_note(note: Optional[dict]) -> bool:
+    """后台命令（Bash run_in_background）结束的通知（CLI 2.1.336 实测 summary = `Background command "<描述>" completed (exit code 0)`，
+    没有 <result> / <usage>；task-id 形如 bkt13gx2f）。与子代理的 `Agent "…" completed` 区分（SPEC §7「后台命令的结束通知」）。"""
+    return bool(note) and bool(_BG_SUMMARY_RE.match(note.get("summary") or ""))
+
+
 def parse_notification(text: str) -> Optional[dict]:
     if not isinstance(text, str) or "<task-notification>" not in text:
         return None
@@ -415,8 +424,10 @@ class Tracker:
                 if note is None:
                     continue
                 note["ts"] = ts
-                aid = note.get("task_id") if AGENT_ID_RE.match(note.get("task_id") or "") else None
                 tid = note.get("tool_use_id")
+                if is_bg_command_note(note) and not (tid and tid in self.calls):
+                    continue   # 后台命令（Bash run_in_background）结束的通知：不是子代理，不进托盘 / 计数
+                aid = note.get("task_id") if AGENT_ID_RE.match(note.get("task_id") or "") else None
                 if aid is None and tid:
                     aid = self.launch.get(tid)
                 if tid and aid and tid not in self.launch:

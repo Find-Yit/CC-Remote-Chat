@@ -101,6 +101,13 @@ class TestTitle(unittest.TestCase):
             H.clean_title_text("<command-name>/review</command-name>\n<command-message>review</command-message>"
                                "<command-args>abc</command-args>"), "/review abc")
 
+    def test_pasted_content_tags_removed(self):
+        """CLI 2.1.336 的粘贴块：标签去掉、内容留下（标题 / 历史列表与 CLI /resume 一致地显示粘贴的文字）。"""
+        t = H.clean_title_text('\n\n<pasted_content id="3aab">\n这是一次冒烟测试\n第二行\n</pasted_content id="3aab">\n')
+        self.assertEqual(t, "这是一次冒烟测试 第二行")
+        self.assertEqual(H.clean_title_text('看这个：<pasted_content id="x1">abc</pasted_content id="x1"> 怎么样'),
+                         "看这个： abc 怎么样")   # 标签换成空格（英文前后不粘连）
+
     def test_truncate_80(self):
         t = H.clean_title_text("字" * 200)
         self.assertEqual(len(t), 80)

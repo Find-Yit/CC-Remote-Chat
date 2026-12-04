@@ -252,7 +252,8 @@ r.payload2 = m.postPayload({ sid: 'b', kind: 'done' }, { title: 'B' }, null, 'b'
 r.sid = ['s0123abc', 'a.b-c_d', '', 'a/b', 'x'.repeat(81), '中文'].map((s) => m.SID_RE.test(s));
 r.hint = [m.authHint(null), m.authHint({ available: true, auth: 'denied' }), m.authHint({ available: true, auth: 'notDetermined' }),
   m.authHint({ available: true, auth: 'authorized', enabled: true }), m.authHint({ available: true, auth: 'authorized', enabled: false }),
-  m.authHint({ available: true, auth: 'notDetermined', enabled: false, error: '不允许此应用发送通知' })];
+  m.authHint({ available: true, auth: 'notDetermined', enabled: false, error: '不允许此应用发送通知' }),
+  m.authHint({ available: true, auth: 'unknown', enabled: false })];
 console.log(JSON.stringify(r));
 """)
         self.assertEqual(out["decide"], [False, False, True, True, True, False])
@@ -274,6 +275,66 @@ console.log(JSON.stringify(r));
         self.assertIn("授权框", out["hint"][2])
         self.assertIn("已授权", out["hint"][3])
         self.assertIn("请求通知授权失败：不允许此应用发送通知", out["hint"][5])
+        self.assertEqual(out["hint"][6], out["hint"][2])     # 原生壳没接入过通知中心（unknown）= 按没授权过的口径
+
+    def test_badge_info(self):
+        """设置里「程序坞角标」一行：各种 auth / badge 组合；老原生壳回包没有 badge 字段当作 unknown。"""
+        out = run_js(r"""
+const B = (auth, badge, extra) => m.badgeInfo({ available: true, enabled: false, auth, ...(badge === undefined ? {} : { badge }), ...(extra || {}) });
+const r = {};
+r.none = [m.badgeInfo(null), m.badgeInfo({ available: false, auth: 'unavailable', badge: 'unknown' })];
+r.cases = {
+  okAuth: B('authorized', 'enabled'), okProv: B('provisional', 'enabled'), okOn: B('authorized', 'enabled', { enabled: true }),
+  unknown: B('unknown', 'unknown'), notDet: B('notDetermined', 'unknown'), notDetDisabled: B('notDetermined', 'disabled'),
+  offAuth: B('authorized', 'disabled'), offNS: B('authorized', 'notSupported'), offProv: B('provisional', 'disabled'),
+  authUnknownBadge: B('authorized', 'unknown'), denied: B('denied', 'disabled'), deniedEnabled: B('denied', 'enabled'),
+  oldShell: B('notDetermined'), oldShellAuth: B('authorized'), weird: B('authorized', 'whatever'),
+};
+// setStatus：badge 字段解析（老原生壳没有 → unknown；乱值 → unknown）
+const n = new m.SysNotify(null);
+r.parsed = [];
+for (const raw of [{ available: true, enabled: true, auth: 'authorized', badge: 'enabled' }, { available: true, enabled: false, auth: 'notDetermined' },
+  { available: true, auth: 'authorized', badge: 5 }, { available: true, auth: 'authorized', badge: 'notSupported' }, { available: true }]) {
+  n.setStatus(raw);
+  r.parsed.push([n.status.auth, n.status.badge]);
+}
+console.log(JSON.stringify(r));
+""")
+        self.assertEqual(out["none"], [None, None])
+        c = out["cases"]
+        kinds = {k: v["kind"] for k, v in c.items()}
+        self.assertEqual(kinds, {
+            "okAuth": "ok", "okProv": "ok", "okOn": "ok", "unknown": "ask", "notDet": "ask", "notDetDisabled": "ask",
+            "offAuth": "off", "offNS": "off", "offProv": "off", "authUnknownBadge": "ask", "denied": "denied",
+            "deniedEnabled": "denied", "oldShell": "ask", "oldShellAuth": "ask", "weird": "ask"})
+        # 角标开着：说明 + 没有按钮
+        self.assertIn("新回复 + 待处理", c["okAuth"]["text"])
+        self.assertNotIn("button", c["okAuth"])
+        self.assertFalse(c["okAuth"]["warn"])
+        # 没接入 / 没授权：「允许显示角标」，点了提示在授权框里点允许、只授权不弹横幅
+        for k in ("unknown", "notDet", "oldShell"):
+            self.assertEqual(c[k]["button"], "允许显示角标")
+            self.assertIn("通知授权后才显示程序坞图标上的数字", c[k]["text"])
+            self.assertIn("授权框里点「允许」", c[k]["pending"])
+            self.assertIn("不会因此弹通知横幅", c[k]["pending"])
+        # unknown 的文字要同时覆盖「正常」与「被系统吞掉」；notDetermined 明说现在不显示（琥珀色圆点）
+        self.assertIn("不用管", c["unknown"]["text"])
+        self.assertFalse(c["unknown"]["warn"])
+        self.assertIn("还没授权", c["notDet"]["text"])
+        self.assertTrue(c["notDet"]["warn"])
+        # 已授权但角标关着：打开系统设置，指到「标记应用程序图标」
+        for k in ("offAuth", "offNS", "offProv"):
+            self.assertEqual(c[k]["button"], "打开系统设置")
+            self.assertIn("系统设置里关着", c[k]["text"])
+            self.assertIn("标记应用程序图标", c[k]["pending"])
+            self.assertTrue(c[k]["warn"])
+        # 拒绝：通知被拒绝、角标也不显示
+        for k in ("denied", "deniedEnabled"):
+            self.assertEqual(c[k]["button"], "打开系统设置")
+            self.assertIn("不允许本应用发通知", c[k]["text"])
+            self.assertIn("数字也不会显示", c[k]["text"])
+        self.assertEqual(out["parsed"], [["authorized", "enabled"], ["notDetermined", "unknown"], ["authorized", "unknown"],
+                                         ["authorized", "notSupported"], ["unknown", "unknown"]])
 
     def test_controller_with_stub_bridge(self):
         """SysNotify 控制器：stub 掉 window.webkit.messageHandlers.ccrNotify，核对调用时机与内容（不碰 DOM）。"""
@@ -282,7 +343,7 @@ const calls = [];
 const listeners = {};
 let status = { available: true, enabled: true, auth: 'authorized' };
 const win = {
-  webkit: { messageHandlers: { ccrNotify: { postMessage: (msg) => { calls.push(msg); return Promise.resolve(msg.op === 'status' || msg.op === 'enable' ? { ...status, ...(msg.op === 'enable' ? { enabled: msg.on } : {}) } : { ok: true }); } } } },
+  webkit: { messageHandlers: { ccrNotify: { postMessage: (msg) => { calls.push(msg); return Promise.resolve(msg.op === 'status' || msg.op === 'enable' || msg.op === 'badge' ? { ...status, ...(msg.op === 'enable' ? { enabled: msg.on } : {}) } : { ok: true }); } } } },
   addEventListener: (t, fn) => { listeners[t] = fn; },
 };
 const opened = [];
@@ -343,18 +404,22 @@ calls.length = 0;
 n.clear('b');
 n.clear('../x');
 r.clear = calls.map((c) => [c.op, c.sid]);
+// 角标按钮：op=badge，回包刷新状态；老原生壳不认（reject）→ null
+status = { available: true, enabled: false, auth: 'authorized', badge: 'enabled' };
+calls.length = 0;
+r.badge = [await n.requestBadge(), calls.map((c) => c.op)];
 // 浏览器里没有 handler：什么都不做
 const plain = new m.SysNotify({ addEventListener: () => { throw new Error('不该注册'); } });
 plain.init({});
 plain.onMeta(S('b', { done_at: now + 99, unread: true }));
-r.plain = [plain.available, plain.status, await plain.refresh(), await plain.setEnabled(true)];
+r.plain = [plain.available, plain.status, await plain.refresh(), await plain.setEnabled(true), await plain.requestBadge()];
 // handler 报错 / 拒绝：不抛出
 const bad = new m.SysNotify({ webkit: { messageHandlers: { ccrNotify: { postMessage: () => Promise.reject(new Error('rejected')) } } }, addEventListener() {} });
-r.bad = await bad.refresh();
+r.bad = [await bad.refresh(), await bad.requestBadge()];
 console.log(JSON.stringify(r));
 """)
         self.assertTrue(out["available"])
-        self.assertEqual(out["status"], {"available": True, "enabled": True, "auth": "authorized", "error": None})
+        self.assertEqual(out["status"], {"available": True, "enabled": True, "auth": "authorized", "badge": "unknown", "error": None})
         self.assertEqual(out["posts"], [
             ["post", "b", "done", "B", "完成", False],
             ["post", "b", "attention", "B", "需要审批：Bash", False],
@@ -368,8 +433,10 @@ console.log(JSON.stringify(r));
         self.assertEqual(out["prevented"], 3)
         self.assertEqual(out["opened3"], ["b", "zz", "a"])
         self.assertEqual(out["clear"], [["clear", "b"]])
-        self.assertEqual(out["plain"], [False, None, None, None])
-        self.assertIsNone(out["bad"])
+        self.assertEqual(out["plain"], [False, None, None, None, None])
+        self.assertEqual(out["bad"], [None, None])
+        self.assertEqual(out["badge"], [{"available": True, "enabled": False, "auth": "authorized", "badge": "enabled", "error": None},
+                                        ["badge"]])
 
     def test_keepawake_text(self):
         out = run_js(r"""
@@ -482,14 +549,42 @@ print(String(data: try! JSONSerialization.data(withJSONObject: ["parse": out, "s
         a = src.index("// MARK: - 系统通知")
         b = src.index("func sanitizeFilename")
         body = src[a:b]
-        # 授权只在用户打开开关时请求（enable 里）；启动时 setUp 只设 delegate
+        # 授权只在用户操作时请求：唯一的 requestAuthorization 在 requestAuth 里，申请 [.alert, .badge]；
+        # requestAuth 只由 enable（打开开关）和 badge（角标按钮）调用；启动时 setUp 只设 delegate
         self.assertEqual(src.count("requestAuthorization("), 1)
-        req = body.index("requestAuthorization(")
-        self.assertGreater(req, body.index("func enable("))
-        self.assertLess(req, body.index("func post("))
+        self.assertIn("requestAuthorization(options: [.alert, .badge])", body)
+        ra = body[body.index("func requestAuth("):body.index("func openNotificationSettings(")]
+        self.assertIn("requestAuthorization(", ra)
+        self.assertIn("applyBadge(force: true)", ra)            # 授权结果回来后强制重刷角标
+        callers = [i for i in range(len(body)) if body.startswith("requestAuth(", i)]
+        self.assertEqual(len(callers), 4)                       # 定义 1 + enable 1 + badge 2
+        en = body[body.index("func enable("):body.index("func post(")]
+        self.assertEqual(en.count("self.requestAuth("), 3)      # enable 1 + badge 2（badge 在 enable 与 post 之间）
+        bd = body[body.index("func badge("):body.index("func requestAuth(")]
+        self.assertEqual(bd.count("self.requestAuth("), 2)
+        self.assertNotIn("self.enabled = ", bd)                 # 角标按钮只授权，不打开横幅通知开关
+        self.assertIn("openNotificationSettings()", bd)
+        self.assertIn('case "badge":', body)
         setup = body[body.index("func setUp("):body.index("nonisolated static func authName")]
         self.assertNotIn("requestAuthorization", setup)
+        self.assertNotIn("touched", setup)
         self.assertIn("Self.supported && enabled", setup)
+        # 懒接入：没接入过（touched == false）时 status 不调用任何 UN API；enable / badge 先记 touched 再碰 UN
+        st = body[body.index("func status("):body.index("func enable(")]
+        self.assertLess(st.index("guard touched else"), st.index("UNUserNotificationCenter"))
+        self.assertNotIn("UNUserNotificationCenter", st[:st.index("guard touched else")])
+        self.assertIn('"badge": "unknown"', st[st.index("guard touched else"):st.index("UNUserNotificationCenter")])
+        for part in (en[:en.index("func badge(")], bd):
+            self.assertLess(part.index("touched = true"), part.index("UNUserNotificationCenter"))
+        self.assertIn("enabled || UserDefaults.standard.bool(forKey: kNotifyTouchedKey)", body)
+        # 系统设置：macOS 13+ 的扩展 URL（带 bundle id），退回通知总页
+        self.assertIn("x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=", body)
+        self.assertIn("x-apple.systempreferences:com.apple.preference.notifications", body)
+        # 角标：force 时先 nil、下一轮 runloop 再设回；激活时强制重刷
+        ab = src[src.index("func applyBadge(force: Bool)"):src.index("static func unreadCount")]
+        self.assertLess(ab.index("tile.badgeLabel = nil"), ab.index("DispatchQueue.main.async"))   # 下一轮 runloop 再设回
+        act = src[src.index("func applicationDidBecomeActive"):src.index("func applicationWillTerminate")]
+        self.assertIn("applyBadge(force: true)", act)
         # 不在 .app 里（没有 bundle id）时绝不调用 UNUserNotificationCenter.current()（会抛异常）
         self.assertIn('Bundle.main.bundleURL.pathExtension == "app"', body)
         # 通知不带声音（提示音由后端 afplay 负责）；同一会话同一个 identifier

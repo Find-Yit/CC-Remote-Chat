@@ -40,6 +40,8 @@
 - **输入框 ↑/↓ 历史**：把这个会话里之前发过的消息放回输入框，用法和终端里的 claude 一样。
 - **左侧 prompt 小格子**：时间线左边每条提问一格，悬停预览、点击跳到那一轮，可用键盘和滚轮。
 - **子代理**：托盘与抽屉，查看子代理的进度和输出。
+- **Codex 任务**（可选）：Claude 用 codexd 指挥 OpenAI Codex 干活时，在聊天里看 Codex 的进度、插话、回答它的提问、批准它的操作，见下文「让 Claude 指挥 Codex」。
+- **GPU 监控**（服务器模式）：侧栏「GPU」按钮打开右侧面板，查看自己作业里每张卡的利用率、显存、温度、功率与曲线；某张卡空闲太久时提醒（时长可设，0 = 关）。
 - **历史会话**：浏览 `~/.claude/projects/` 里的历史会话，一键 `--resume` 续接。
 - **不怕断线**：关窗口、退出 app、ssh 断开都不会打断 `claude`，下次打开自动重新连上。
 - **提示音**：回复完成、或需要你操作（审批/提问）时，用系统声音提醒。
@@ -178,6 +180,27 @@ Mac ──ssh <主机别名>──▶ 登录节点 ──srun --jobid=<J> --over
   - Slurm step：`ccr-keeper` 负责让 tmux 保持运行，`ccr-agent` 负责连接；
   - 仅当你给会话选了 API key 时，才有 `~/.cc-remote-chat/keys/` 下权限为 0600 的 key 文件。
 - 一个作业的所有会话都结束后，keeper 会自己退出。
+- 用到 GPU 监控时（侧栏「GPU」面板或空闲提醒），每个带 GPU 的运行中作业里还有一个 `ccr-gpumon` step，登录节点上有一个 `ccr-gpumon-supervisor` 进程；退出 app 后自动清理。
+
+## 让 Claude 指挥 Codex（可选）
+
+配套的 Claude Code 插件 **codex-commander**（在本仓库的 `plugins/codex-commander/`）让 Claude 把活派给 OpenAI Codex：Claude 派活、回答 Codex 的提问、插话、验收，Codex 经官方 `codex app-server` 一轮一轮地干。配合 CC Remote Chat：
+
+- 聊天里 Claude 启动的 Codex 任务显示成任务卡，点开右侧「Codex」面板实时看 Codex 的过程（思考、命令、改动、汇报）；
+- 你可以直接插话、排队下一条指示、打断，或替 Claude 回答 Codex 的提问；
+- Codex 要越权执行命令 / 改文件时弹出**审批卡，只能由你点**：Claude 和驱动都不能代批；等你审批的任务在侧栏标黄，并有提示音和系统通知。
+
+**前提**：已安装并登录 Codex CLI（≥ 0.163，终端里 `codex` 能用）；python3 ≥ 3.9。
+
+**安装**：在 `claude` 里依次输入
+
+```
+/plugin marketplace add Find-Yit/CC-Remote-Chat
+/plugin install codex-commander@cc-remote-chat
+/codex-commander:setup
+```
+
+`setup` 只往 `~/.codexd/` 里安装 codexd 驱动（命令 `~/.codexd/bin/codexctl`）。插件不带 hooks，不改 Claude Code 和 Codex 的配置，不改 PATH 与 shell 配置；Codex 的模型、沙箱、审批都跟随你自己的 Codex 配置（`~/.codex/config.toml`）。服务器会话要用的话，在服务器上的 `claude` 里同样装一遍。安装状态可以在 CC Remote Chat 的「设置 → Codex 协作」里查看。
 
 ## 配置
 
@@ -192,6 +215,8 @@ Mac ──ssh <主机别名>──▶ 登录节点 ──srun --jobid=<J> --over
 | `extra_srun_args` | `""` | 额外的 srun 参数，**严格白名单**：`--gres`、`--gpus`、`--gpus-per-node`、`--gpus-per-task`、`--cpus-per-task`、`--cpus-per-gpu`、`--mem`、`--mem-per-cpu`、`--mem-per-gpu`、`--time`、`--cpu-bind`、`--gpu-bind`，必须写成 `--选项=值` |
 | `notify_enabled` / `notify_on_done` / `notify_on_attention` | `true` | 提示音总开关 / 完成时 / 需要操作时 |
 | `notify_sound` | `Blow` | `/System/Library/Sounds` 里的声音名 |
+| `gpu_idle_alert_min` | `20` | GPU 监控：某张卡空闲这么多分钟就提醒（5–240）；`0` = 关闭后台提醒 |
+| `gpu_gpm` | `true` | GPU 监控是否采集张量核等 GPM 指标（在作业里做 profiling 时可以关掉） |
 
 命令行参数：
 

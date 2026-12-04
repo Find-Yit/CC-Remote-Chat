@@ -460,6 +460,63 @@ class Notifier:
             log.info("提示音：%s %s（%s）", kw.get("event") or "test", name, kw.get("sid") or "-")
         return path
 
+    def codex_attention(self, sid: str, still: Callable[[], bool], on_confirm: Callable[[], None],
+                        delay: Optional[float] = None) -> None:
+        """Codex 等你审批 / 回答（通用版 codexd，SPEC §17.8）：与 Claude 的「需要操作」同一个声音、同一组开关
+        （notify_enabled + notify_on_attention）、同一个全局间隔。delay 秒后 still() 仍为真（还没被批 / 答掉）才算确认：
+        先调用 on_confirm()（记 attn_at，系统通知用；不看响不响），再决定响不响；碰上全局间隔最多推迟 GAP_RETRIES 次，
+        每次推迟后都重新 still()。去重（同一个 A<n> / Q<n> 只提醒一次）由调用方负责。回调都在锁外、定时器线程里。"""
+        d = self.CONFIRM_DELAY if delay is None else max(0.0, float(delay))
+        self._schedule(d, lambda: self._codex_confirm(sid, still, on_confirm, 0))
+
+    def _codex_confirm(self, sid: str, still, on_confirm, tries: int) -> None:
+        try:
+            ok = bool(still())
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok:
+            self._note("skip", sid=sid, event="codex", reason="state_changed")
+            return
+        if tries == 0:
+            try:
+                on_confirm()
+            except Exception:  # noqa: BLE001  回调出错不能影响提示音
+                log.exception("Codex 待处理回调出错")
+        cfg = self.settings()
+        play = False
+        retry = None
+        with self._lock:
+            now = self._clock()
+            if not cfg["enabled"] or not cfg["on_attention"]:
+                self._note("skip", sid=sid, event="codex", reason="disabled")
+            elif self._last_play is not None and now - self._last_play < self.GLOBAL_GAP:
+                if tries < self.GAP_RETRIES:
+                    retry = self.GLOBAL_GAP - (now - self._last_play) + 0.05
+                    self._note("defer", sid=sid, event="codex", reason="global_gap")
+                else:
+                    self._note("skip", sid=sid, event="codex", reason="global_gap")
+            else:
+                play = True
+                self._last_play = now
+        if play:
+            self._do_play(cfg, sid=sid, event="codex")
+        if retry is not None:
+            self._schedule(retry, lambda: self._codex_confirm(sid, still, on_confirm, tries + 1))
+
+    def alert_sound(self, tag: str = "gpu") -> Optional[str]:
+        """后台提醒（GPU 空闲提醒，SPEC §16.4）的提示音：与会话提示音同一个声音、同一个总开关 notify_enabled、
+        同样 afplay / dry_run（--no-sound 只记日志）。调用方自己限频（GPU 提醒 60 秒最多一次）；这里不看
+        notify_on_done / notify_on_attention，也不受会话的全局间隔影响（但会更新它，避免紧接着叠响）。
+        返回播放的文件路径；总开关关着 / 找不到声音 → None。"""
+        cfg = self.settings()
+        if not cfg["enabled"]:
+            self._note("skip", event=tag, reason="disabled")
+            log.info("提示音跳过：%s（总开关已关）", tag)
+            return None
+        with self._lock:
+            self._last_play = self._clock()
+        return self._do_play(cfg, event=tag)
+
     def test(self, sound: Optional[str] = None) -> str:
         """「试听」：立即播放一次（不看开关；sound 不给 = 当前设置）。返回播放的文件名（不含目录）。"""
         cfg = self.settings()

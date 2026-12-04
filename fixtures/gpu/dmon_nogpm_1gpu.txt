@@ -1,0 +1,5 @@
+# gpu    pwr  gtemp  mtemp     sm    mem    enc    dec    jpg    ofa   mclk   pclk     fb   bar1   ccpm 
+# Idx      W      C      C      %      %      %      %      %      %    MHz    MHz     MB     MB     MB 
+    0    311     40     41     91     33      0      0      0      0   2619   1980   9929   9930      0 
+    0    472     39     42    100     27      0      0      0      0   2619   1980   9929   9930      0 
+    0    360     41     42    100      9      0      0      0      0   2619   1980   9929   9930      0 

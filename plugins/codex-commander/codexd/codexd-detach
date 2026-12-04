@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""codexd-detach：把一条长命令脱离启动（macOS / Linux 通用，不依赖 setsid 命令；只用 Python 标准库）。
+
+用法：codexd-detach [--log 日志文件] [--cwd 目录] -- 命令 [参数…]
+
+- 子进程 os.setsid() 自成一个会话 / 进程组，stdin 接 /dev/null，stdout/stderr 追加到日志（不给 --log 就丢弃），
+  所以调用它的命令结束、或 Codex 结束那条命令的进程组时，作业不受影响。
+- 成功时立即在 stdout 打印后台进程号（一行纯数字），退出码 0；命令不存在等 exec 失败时报错、退出码 127。
+- 环境里有 CODEXD_TASK_DIR（codexd 驱动启动的 Codex 都有）时，把作业登记到 <任务>/run/detached/<pid>.json，
+  codexctl stop 会按进程组一并结束它；登记失败（例如沙箱不让写）只警告，不影响作业本身。
+- 在 Codex 的沙箱里运行时拒绝（退出码 3，什么都不启动）：
+  Linux 的 bubblewrap 沙箱给每条命令一个新的 PID 命名空间（--unshare-pid --die-with-parent），命令一结束，
+  里面脱离出去的作业也会被内核杀掉，打印的进程号也只在命名空间里有效；macOS 的 Seatbelt 不杀进程，
+  但作业会一直受沙箱限制（写不了工作目录外、常常不能联网）。判断依据：CODEX_SANDBOX（Codex 在 Seatbelt 下设置）、
+  CODEX_SANDBOX_NETWORK_DISABLED=1（沙箱禁网时设置）、Linux 上本进程的 PID 命名空间与驱动传来的 CODEXD_PIDNS 不同。
+  这时要按 Codex 的规则申请在沙箱外运行这条命令（sandbox_permissions=require_escalated，写明理由），由用户审批。
+"""
+import errno
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def usage(msg=None):
+    if msg:
+        sys.stderr.write(f"codexd-detach：{msg}\n")
+    sys.stderr.write("用法：codexd-detach [--log 日志文件] [--cwd 目录] -- 命令 [参数…]\n")
+    sys.exit(2)
+
+
+def parse(argv):
+    log, cwd = None, None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            return log, cwd, argv[i + 1:]
+        if a in ("--log", "--cwd"):
+            if i + 1 >= len(argv):
+                usage(f"{a} 后面要跟路径")
+            if a == "--log":
+                log = argv[i + 1]
+            else:
+                cwd = argv[i + 1]
+            i += 2
+            continue
+        if a in ("-h", "--help"):
+            usage()
+        return log, cwd, argv[i:]   # 没写 -- 时，第一个不认识的参数起就是命令
+    return log, cwd, []
+
+
+def start_id(pid):
+    """与 codexctl 一致的进程启动时间标识（common.proc_starttime）；同目录没有 common.py 时退回 ps lstart。"""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import common
+        return common.proc_starttime(pid)
+    except Exception:
+        try:
+            r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+                               env=dict(os.environ, LC_ALL="C", LANG="C"))
+            return " ".join(r.stdout.split()) or None
+        except Exception:
+            return None
+
+
+def register(pid, cmd, log, cwd):
+    td = os.environ.get("CODEXD_TASK_DIR")
+    if not td:
+        return
+    d = os.path.join(td, "run", "detached")
+    try:
+        os.makedirs(d, exist_ok=True)
+        rec = {"pid": pid, "pgid": pid, "start": start_id(pid), "cmd": cmd, "log": log, "cwd": cwd,
+               "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        tmp = os.path.join(d, f".{pid}.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(d, f"{pid}.json"))
+    except OSError as e:
+        sys.stderr.write(f"codexd-detach：警告：没能登记到 {d}（{e}）；作业照常运行，但 codexctl stop 不会结束它\n")
+
+
+def sandbox_reason(env=None):
+    """在 Codex 沙箱里时返回一句原因，否则 None。"""
+    env = os.environ if env is None else env
+    if env.get("CODEX_SANDBOX"):
+        return f"CODEX_SANDBOX={env['CODEX_SANDBOX']}（Codex 的 {env['CODEX_SANDBOX']} 沙箱）"
+    if env.get("CODEX_SANDBOX_NETWORK_DISABLED") == "1":
+        return "CODEX_SANDBOX_NETWORK_DISABLED=1（Codex 的沙箱，禁网）"
+    want = env.get("CODEXD_PIDNS")
+    if want and sys.platform.startswith("linux"):
+        try:
+            mine = os.readlink("/proc/self/ns/pid")
+        except OSError:
+            mine = None
+        if mine and mine != want:
+            return f"PID 命名空间 {mine} 与驱动的 {want} 不同（Codex 的 bubblewrap 沙箱，命令结束时作业会被杀）"
+        if mine is None and os.getpid() < 100:
+            return f"读不到 PID 命名空间且进程号很小（{os.getpid()}），像是在 PID 隔离的沙箱里"
+    return None
+
+
+def main(argv):
+    log, cwd, cmd = parse(argv)
+    if not cmd:
+        usage("缺少要运行的命令")
+    why = sandbox_reason()
+    if why:
+        sys.stderr.write(
+            f"codexd-detach：拒绝在 Codex 的沙箱里脱离启动：{why}。\n"
+            "  沙箱里脱离出去的作业会随这条命令被杀（Linux）或一直受沙箱限制（macOS），驱动也等不到它。\n"
+            "  请把同一条 codexd-detach 命令申请在沙箱外运行（shell 工具的 sandbox_permissions=require_escalated，"
+            "justification 写明要跑什么、预计多久），由用户审批；审批策略不允许申请或被拒绝时，用 ask_commander 说明。\n")
+        return 3
+    cwd = os.path.abspath(cwd) if cwd else os.getcwd()
+    if log:
+        log = os.path.abspath(os.path.join(cwd, log))
+        os.makedirs(os.path.dirname(log) or ".", exist_ok=True)
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:   # 子进程：脱离、重定向、exec
+        try:
+            os.close(r)
+            os.setsid()
+            os.chdir(cwd)
+            fd_in = os.open(os.devnull, os.O_RDONLY)
+            fd_out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644) if log else os.open(os.devnull, os.O_WRONLY)
+            os.dup2(fd_in, 0)
+            os.dup2(fd_out, 1)
+            os.dup2(fd_out, 2)
+            for fd in (fd_in, fd_out):
+                if fd > 2:
+                    os.close(fd)
+            os.set_inheritable(w, False)   # exec 成功时管道自动关闭，父进程读到 EOF
+            os.execvp(cmd[0], cmd)
+        except OSError as e:
+            try:
+                os.write(w, str(e.errno or errno.EIO).encode())
+            finally:
+                os._exit(127)
+        os._exit(127)
+    os.close(w)
+    data = b""
+    while True:
+        chunk = os.read(r, 64)
+        if not chunk:
+            break
+        data += chunk
+    os.close(r)
+    if data:
+        try:
+            code = int(data.decode() or errno.EIO)
+        except ValueError:
+            code = errno.EIO
+        os.waitpid(pid, 0)
+        sys.stderr.write(f"codexd-detach：启动失败：{cmd[0]}：{os.strerror(code)}\n")
+        return 127
+    register(pid, cmd, log, cwd)
+    print(pid, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -27,11 +27,24 @@ export function modeLabel(m) { return MODE_LABELS[m] ? `${MODE_LABELS[m]} · ${m
 
 // ---------- toast ----------
 let toastHost = null;
-export function toast(text, level = 'info', ms = 4200) {
+/**
+ * 右下角提示条。opts.action = {label, onClick}：提示条里带一个按钮（如「撤销」），点了执行 onClick 并立即收起提示条
+ * （不带 opts 时与以前完全一样）。
+ */
+export function toast(text, level = 'info', ms = 4200, opts = null) {
   if (!toastHost) { toastHost = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.appendChild(toastHost); }
   const t = h('div', { class: 'toast lv-' + level }, String(text));
+  let gone = false;
+  const dismiss = () => { if (gone) return; gone = true; t.classList.add('out'); setTimeout(() => t.remove(), 300); };
+  const act = opts && opts.action;
+  if (act && act.label && typeof act.onClick === 'function') {
+    t.classList.add('has-action');
+    const b = h('button', { class: 'link-btn toast-action', type: 'button' }, String(act.label));
+    b.addEventListener('click', () => { dismiss(); act.onClick(); });
+    t.appendChild(b);
+  }
   toastHost.appendChild(t);
-  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, ms);
+  setTimeout(dismiss, ms);
 }
 
 // ---------- 通用 modal ----------

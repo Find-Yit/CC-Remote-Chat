@@ -1,0 +1,2 @@
+{"task_id": "ccrlink", "task_dir": "/home/user/codexd_demo/tasks/ccrlink", "feed": "/home/user/codexd_demo/tasks/ccrlink/run/feed.jsonl", "registered_at": "2026-12-03T18:01:26+08:00", "claude_session_ids": ["aaaaaaaa-1111-4222-8333-444444444444"]}
+{"task_id": "ccrlink", "task_dir": "/home/user/codexd_demo/tasks/ccrlink", "feed": "/home/user/codexd_demo/tasks/ccrlink/run/feed.jsonl", "registered_at": "2026-12-03T18:01:26+08:00", "claude_session_ids": ["aaaaaaaa-1111-4222-8333-444444444444", "bbbbbbbb-1111-4222-8333-444444444444"]}

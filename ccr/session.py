@@ -39,7 +39,7 @@ from . import attach as ccr_attach
 from . import autoarchive as ccr_archive
 from . import notify as ccr_notify
 from . import opprogress as ccr_op
-from . import remote, stats, subagents, titles, tui_parse, tuiact
+from . import codextasks, remote, stats, subagents, titles, tui_parse, tuiact
 
 log = logging.getLogger("ccr.session")
 
@@ -60,6 +60,12 @@ SCOPES = ("session", "save")
 MODE_CYCLE = ("manual", "acceptEdits", "plan", "bypassPermissions", "auto")
 MAX_MODE_STEPS = 6
 BLOB_TIMEOUT = 90.0   # get_blob 的远端超时（秒）
+CODEX_CTL_TIMEOUT = 45.0   # codex_ctl 的远端超时（agent 那边 codexctl 自己 30 秒超时）
+CODEX_ASK_DELAY = 15.0     # Codex 的提问这么久没人回答才提醒（Claude 通常会先答；审批只有用户能批，按普通去抖，§17.8）
+
+
+def codextasks_ctl_timeout() -> float:
+    return CODEX_CTL_TIMEOUT
 _KEEP = object()   # restart(api_key_id=…) 的"不传 = 沿用当前 API key"
 
 _SID_RE = re.compile(r"^s[0-9a-f]{12}\Z")
@@ -238,6 +244,15 @@ class _Session:
         # 子代理：摘要/条目在 subs（ccr.subagents.Tracker），每个子代理只把最新一条摘要事件留作回放（sa_env）
         self.subs = subagents.Tracker()
         self.sa_env: "dict[str, dict]" = {}
+        # Codex 任务（codexd，SPEC §17）：汇总在 codex（ccr.codextasks.Tracker），每个任务只把最新一条摘要事件留作回放（cx_env）；
+        # claude_ids = 该 app 会话用过的 claude session id（/clear、续接、重启都会换，最多 20 个，持久化；§17.2 第 1 条）
+        self.codex = codextasks.Tracker()
+        self.cx_env: "dict[str, dict]" = {}
+        self.claude_ids: list = []
+        self.cx_locks: "dict[str, threading.Lock]" = {}   # 同一任务的 codexctl 操作串行
+        self.cx_stale: "dict[str, bool]" = {}             # 已发布的「可能失联」标记（定时复查，变了重发摘要）
+        self.cx_loading: "dict[str, bool]" = {}           # 首次加载分了好几批：还没收完的任务 key → 第一批是否 reset
+        self.cx_attn_seen: "dict[str, set]" = {}          # 已经提醒过 / 当作基线的待处理编号（任务 key → {A<n>, Q<n>}，§17.8）
         # 标题：cli_title = Claude Code 自己的会话标题（/rename > 自动标题 > 首条输入，来自 transcript，见 ccr.titles）；
         # title_user = 用户在本应用里明确起过名字（True）/ 没有（False，显示 cli_title）/ 旧记录待判断（None）
         self.titles = titles.TitleTracker()
@@ -257,6 +272,7 @@ class _Session:
         self.done_pending_since: Optional[float] = None   # 满足条件的起点（monotonic）；None = 当前不满足
         # 最近一次确认"需要操作"（与提示音同一个判定，见 _on_notify_event）的时间：原生窗口的系统通知用（SPEC §12.1）
         self.attn_at: Optional[float] = None
+        self.attn_src: Optional[str] = None   # 最近一次 attn_at 是谁引起的："claude"（对话框）/ "codex"（Codex 等你审批 / 回答，§17.8）
         # 自动归档（ccr/autoarchive.py，SPEC §15.4）：chat_at = transcript 主线条目最晚的时间，touched_at = 最近一次用户操作
         # （发键 / 粘贴 / 启动 claude）；随 sessions.json 持久化。archived = 正在被自动归档（app/removed 的 data.archived）
         self.chat_at: Optional[float] = None
@@ -289,7 +305,7 @@ class _Session:
 
     def meta(self) -> dict:
         sub_counts = self.subs.counts(self.exited)
-        return {
+        m = {
             "sid": self.sid, "title": self.title, "jobid": self.jobid, "cwd": self.cwd,
             "display_title": self.display_title(), "cli_title": self.cli_title, "title_user": self.title_user,
             "order": self.order, "in_project": self.in_project, "working": self.working(sub_counts["running"]),
@@ -307,7 +323,11 @@ class _Session:
             "mode_cycle": mode_cycle(self.launch, self.modes_seen),
             "op": ccr_op.public(self.op),
             "attn_at": self.attn_at,
+            "attn_kind": self.attn_src,
         }
+        # {"running", "waiting", "approvals", "attn"}；没有 Codex 任务时为 null（不能省略：前端按键合并 meta，省略会留着旧计数）
+        m["codex"] = self.codex.counts()
+        return m
 
     def live(self) -> bool:
         return self.attached and not self.exited
@@ -576,6 +596,13 @@ class SessionManager:
         self.op_fail_linger = 600.0
         self._op_ids = itertools.count(1)
         self.sub_queue_size = 20000
+        # Codex 任务（§17）：把任务提示 / claude session id 交给 agent 的后台线程（合并 cx_debounce 秒内的变化）
+        self._cx_dirty: "dict[str, bool]" = {}
+        self._cx_sent: "dict[str, tuple]" = {}
+        self._cx_evt = threading.Event()
+        self._cx_thread: Optional[threading.Thread] = None
+        self.cx_debounce = 1.0
+        self.cx_ctl_wait = 50.0          # 同一任务上一条 codexctl 操作还没返回：最多等这么久
         # 持久化
         self._persist_lock = threading.Lock()
         self._dirty = threading.Event()
@@ -626,6 +653,7 @@ class SessionManager:
         latest = [s.screen_env for s in self._sessions.values()
                   if s.screen_env is not None and s.screen_env["gseq"] > gseq]
         latest += [e for s in self._sessions.values() for e in s.sa_env.values() if e["gseq"] > gseq]
+        latest += [e for s in self._sessions.values() for e in s.cx_env.values() if e["gseq"] > gseq]
         if latest:
             out = sorted(out + latest, key=lambda e: e["gseq"])
         return out
@@ -651,7 +679,7 @@ class SessionManager:
         s = self._get(sid)
         with self._lock:
             evs = list(s.events)
-            extra = list(s.sa_env.values())
+            extra = list(s.sa_env.values()) + list(s.cx_env.values())
             if s.screen_env is not None:
                 extra.append(s.screen_env)
             if extra:
@@ -683,6 +711,15 @@ class SessionManager:
                     else:
                         s.sa_env[aid] = dict(env, data=dict(data, entries=[], **{"from": data.get("total", 0)},
                                                             reset=False))
+            elif kind == "codex":
+                # 同子代理：实时事件带新记录；回放只留每个任务最新的摘要（不带记录，客户端按 start/gen 发现缺口后 GET 补齐）
+                if registered:
+                    key = data.get("key")
+                    if data.get("removed"):
+                        s.cx_env.pop(key, None)
+                    else:
+                        total = (data.get("summary") or {}).get("total", 0)
+                        s.cx_env[key] = dict(env, data=dict(data, entries=[], start=total, reset=False))
             else:
                 self._global.append(env)
                 if registered:
@@ -746,11 +783,16 @@ class SessionManager:
             if s.exited:
                 return
             if kind == "attention":
-                now = time.time()
-                s.attn_at = now if s.attn_at is None or now > s.attn_at else s.attn_at + 0.001   # 单调递增
+                self._bump_attn_locked(s, "claude")
             else:
                 self._mark_done_locked(s)
         self._emit_meta(s)
+
+    @staticmethod
+    def _bump_attn_locked(s: _Session, src: str) -> None:
+        now = time.time()
+        s.attn_at = now if s.attn_at is None or now > s.attn_at else s.attn_at + 0.001   # 单调递增
+        s.attn_src = src
 
     @staticmethod
     def _mark_done_locked(s: _Session) -> None:
@@ -1144,6 +1186,9 @@ class SessionManager:
             threading.Thread(target=self._close_link_quiet, args=(link,), name="ccr-link-close-" + jobid,
                              daemon=True).start()
             self._sync_link_state(jobid)
+            with self._lock:
+                cx = [x for x in self._sessions.values() if x.jobid == jobid and x.codex.tasks]
+            self._cx_tracking(cx, False)
 
     @staticmethod
     def _close_link_quiet(link) -> None:
@@ -1222,6 +1267,10 @@ class SessionManager:
     def _on_link_state(self, jobid: str, state: str, err=None, link=None) -> None:
         if self._stale_link(jobid, link):
             return   # 已被关闭/替换的旧 link 的迟到回调
+        if state != "ready":
+            with self._lock:
+                cx = [x for x in self._sessions.values() if x.jobid == jobid and x.codex.tasks]
+            self._cx_tracking(cx, False)   # agent 没了：Codex 任务的数据冻结（重连后 agent 重新报了才算在跟）
         if state == "ended":
             self._on_job_ended(jobid, err)
             return
@@ -1310,8 +1359,10 @@ class SessionManager:
                 sid_c = ev.get("session_id")
                 reset = bool(ev.get("reset"))
                 with s.lock:
+                    cx_push = False
                     if isinstance(sid_c, str) and _UUID_RE.match(sid_c):
                         s.claude_session_id = sid_c
+                        cx_push = self._note_cid_locked(s, sid_c)
                         if reset:
                             s.tx_loaded.add(sid_c)
                         if any(_is_conversation_entry(e) for e in entries):
@@ -1330,10 +1381,15 @@ class SessionManager:
                                                     "reset": reset, "session_id": sid_c})
                     for aid in sorted(changed):
                         self._publish_subagent_locked(s, aid, [], None, False)
+                    cx_push = self._codex_absorb_locked(s, entries, None) or cx_push
+                if cx_push:
+                    self._cx_mark(s)
                 self._note_session_key(s)
                 self._emit_meta(s)
             elif kind == "subagent":
                 self._apply_subagent(s, ev)
+            elif kind == "codex":
+                self._apply_codex(s, ev)
             elif kind == "exited":
                 self._on_exited_event(s, jobid, ev)
         except Exception:  # noqa: BLE001
@@ -1358,6 +1414,9 @@ class SessionManager:
             self._publish_subagent_locked(s, aid, new, start, reset)
             for gone in evicted:
                 self._publish(s, "subagent", {"type": "subagent", "agent_id": gone, "removed": True})
+            cx_push = self._codex_absorb_locked(s, new, aid)
+        if cx_push:
+            self._cx_mark(s)
         self._emit_meta(s)
 
     def _publish_subagent_locked(self, s: _Session, aid: str, entries: list, start, reset: bool) -> None:
@@ -1405,6 +1464,264 @@ class SessionManager:
             jobid = s.jobid
         return self._req(jobid, op, timeout=timeout, **params)
 
+    # ---------------------------------------------------------------- Codex 任务（codexd，SPEC §17）
+    @staticmethod
+    def _note_cid_locked(s: _Session, cid: str) -> bool:
+        """调用方持有 s.lock。记下该 app 会话用过的 claude session id（最多 20 个）；新的返回 True（要重发给 agent）。"""
+        if cid in s.claude_ids:
+            return False
+        s.claude_ids = (s.claude_ids + [cid])[-codextasks.MAX_IDS:]
+        return True
+
+    def _codex_absorb_locked(self, s: _Session, entries, agent_id: Optional[str]) -> bool:
+        """调用方持有 s.lock。transcript 条目里的 codexctl 命令 → 任务提示 / 锚点；锚点变了的任务重发摘要。
+        返回提示列表是否变了（变了要重发给 agent）。"""
+        if not entries:
+            return False
+        changed, keys = s.codex.absorb_entries(entries, agent_id)
+        for key in sorted(keys):
+            self._publish_codex_locked(s, key, [], None, False)
+        return changed
+
+    def _apply_codex(self, s: _Session, ev: dict) -> None:
+        with s.lock:
+            res = s.codex.apply_event(ev)
+            if res is None:
+                return
+            if res[0] == "removed":
+                s.cx_stale.pop(res[1], None)
+                s.cx_loading.pop(res[1], None)
+                s.cx_attn_seen.pop(res[1], None)
+                self._publish(s, "codex", {"type": "codex", "key": res[1], "removed": True})
+            else:
+                t, new, start, reset, evicted = res
+                self._cx_attn_scan_locked(s, t, baseline=bool(reset or ev.get("load")) or t.key not in s.cx_attn_seen)
+                if reset or ev.get("load"):
+                    # 首次加载 / 从头重读：本机缓存全部，SSE 只推最后 PUSH_TAIL 条（前面的前端按需 GET）；
+                    # 分了好几批的，等最后一批再推一次
+                    first_reset = s.cx_loading.pop(t.key, False) or reset
+                    if ev.get("partial"):
+                        s.cx_loading[t.key] = first_reset
+                    else:
+                        tail, tstart = s.codex.push_tail(t.key)
+                        self._publish_codex_locked(s, t.key, tail, tstart, first_reset)
+                else:
+                    self._publish_codex_locked(s, t.key, new, start, reset)
+                for gone in evicted:
+                    s.cx_stale.pop(gone, None)
+                    s.cx_attn_seen.pop(gone, None)
+                    self._publish(s, "codex", {"type": "codex", "key": gone, "removed": True})
+        self._emit_meta(s)
+
+    def _cx_attn_scan_locked(self, s: _Session, t, baseline: bool) -> None:
+        """调用方持有 s.lock。Codex 等你审批 / 回答（§17.8）：这个任务新出现的待处理编号（A<n> / Q<n>）→ 交给 Notifier
+        去抖确认（审批 CONFIRM_DELAY；提问 CODEX_ASK_DELAY 秒内没人回答才算，Claude 通常会先答）→ 记 attn_at（系统通知）+
+        提示音。首次加载 / 从头重读 / 第一次见到的任务只当基线（app 重启、重连不会把早就在等的再响一遍）。"""
+        ids = t.attn_ids(time.time())
+        seen = s.cx_attn_seen.setdefault(t.key, set())
+        new = [i for i in ids if i not in seen]
+        seen.update(ids)
+        if len(seen) > 400:
+            s.cx_attn_seen[t.key] = set(ids)
+        if baseline or not new or self._shutdown:
+            return
+        fn = getattr(self.notifier, "codex_attention", None)
+        if not callable(fn):
+            return
+        key, sid = t.key, s.sid
+        for i in new:
+            def still(i=i):
+                with s.lock:
+                    x = s.codex.tasks.get(key)
+                    return x is not None and not s.removed and i in x.attn_ids(time.time())
+
+            def confirm():
+                if self._shutdown:
+                    return
+                with s.lock:
+                    self._bump_attn_locked(s, "codex")
+                self._emit_meta(s)
+            fn(sid, still, confirm, None if i.startswith("A") else CODEX_ASK_DELAY)
+
+    def _publish_codex_locked(self, s: _Session, key: str, entries: list, start, reset: bool) -> None:
+        """调用方持有 s.lock。data = {type:"codex", key, gen, summary, entries, start, reset}（SPEC §17.4）。"""
+        summ = s.codex.summary(key)
+        if summ is None:
+            return
+        s.cx_stale[key] = bool(summ.get("stale"))
+        self._publish(s, "codex", {"type": "codex", "key": key, "gen": summ["gen"], "summary": summ,
+                                   "entries": entries, "start": summ["total"] - len(entries) if start is None else start,
+                                   "reset": bool(reset)})
+
+    def _cx_tracking(self, ss, on: bool) -> None:
+        """agent 不再跟这些会话的 Codex 任务了（连接断开 / 关闭）：摘要标 tracking=false（数据冻结，不再判失联）。
+        又跟上时由 agent 的事件把 tracking 置回 true。"""
+        for s in ss:
+            with s.lock:
+                keys = s.codex.set_tracking(on)
+                for key in keys:
+                    self._publish_codex_locked(s, key, [], None, False)
+            if keys:
+                self._emit_meta(s)
+
+    def _cx_mark(self, s: _Session, force: bool = False) -> None:
+        """要把（新的）任务提示 / claude session id 交给 agent：交给后台线程去发（事件线程里不能做远端调用）。
+        force：刚 watch 过（agent 可能是新进程），即使内容没变也重发。"""
+        with self._lock:
+            if self._shutdown:
+                return
+            self._cx_dirty[s.sid] = self._cx_dirty.get(s.sid, False) or force
+            if self._cx_thread is None:
+                self._cx_thread = threading.Thread(target=self._cx_loop, name="ccr-codex", daemon=True)
+                self._cx_thread.start()
+        self._cx_evt.set()
+
+    def _cx_loop(self) -> None:
+        """后台：① 发 codex_watch（合并 1 秒内的变化）；② 每 15 秒复查「可能失联」，变了重发摘要与 meta。"""
+        next_stale = time.monotonic() + 15
+        while not self._shutdown:
+            self._cx_evt.wait(min(15.0, max(0.1, next_stale - time.monotonic())))
+            if self._shutdown:
+                break
+            if self._cx_evt.is_set():
+                self._cx_evt.clear()
+                time.sleep(self.cx_debounce)
+                with self._lock:
+                    dirty, self._cx_dirty = self._cx_dirty, {}
+                for sid, force in dirty.items():
+                    with self._lock:
+                        s = self._sessions.get(sid)
+                    if s is not None:
+                        self._cx_push(s, force)
+            if time.monotonic() >= next_stale:
+                next_stale = time.monotonic() + 15
+                self._cx_check_stale()
+
+    def _cx_push(self, s: _Session, force: bool) -> None:
+        with s.lock:
+            jobid = s.jobid
+            payload = {"hints": s.codex.hint_list(), "session_ids": list(s.claude_ids)}
+            if s.claude_session_id and s.claude_session_id not in payload["session_ids"]:
+                payload["session_ids"] = (payload["session_ids"] + [s.claude_session_id])[-codextasks.MAX_IDS:]
+        if not jobid or s.removed:
+            return
+        sig = (jobid, json.dumps(payload, sort_keys=True))
+        if not force and self._cx_sent.get(s.sid) == sig:
+            return
+        if self._link_state(jobid) != "ready":
+            return   # 重连后 watch 会再带 force 重发
+        try:
+            self._req(jobid, "codex_watch", timeout=20, sid=s.sid, on=True, **payload)
+            self._cx_sent[s.sid] = sig
+        except OpError as e:
+            log.info("codex_watch(%s) 失败：%s", s.sid, e)
+
+    def _cx_check_stale(self) -> None:
+        with self._lock:
+            ss = list(self._sessions.values())
+        now = time.time()
+        for s in ss:
+            changed = False
+            with s.lock:
+                if not s.codex.tasks:
+                    continue
+                for key, st in s.codex.stale_flags(now).items():
+                    if s.cx_stale.get(key) != st:
+                        self._publish_codex_locked(s, key, [], None, False)
+                        changed = True
+            if changed:
+                self._emit_meta(s)
+
+    def list_codex(self, sid) -> dict:
+        """GET /api/sessions/<sid>/codex → {"tasks": [摘要…]}（按 updated_at 倒序）。"""
+        s = self._get(sid)
+        with s.lock:
+            return {"tasks": s.codex.summaries()}
+
+    def get_codex(self, sid, key, start=0) -> Optional[dict]:
+        """GET /api/sessions/<sid>/codex/<key>?start=n；会话不存在抛 KeyError，任务不存在返回 None。"""
+        s = self._get(sid)
+        if not isinstance(key, str) or not codextasks.KEY_RE.match(key):
+            return None
+        with s.lock:
+            return s.codex.detail(key, start)
+
+    def codex_hide(self, sid, key, body) -> dict:
+        """POST /api/sessions/<sid>/codex/<key>/hide {"hidden": true|false}：用户点托盘行的 ×「从列表移除」/ 撤销（SPEC §17.4）。
+        只改本程序自己的显示状态（sessions.json 的 codex_hidden），绝不碰服务器上的 codexd 文件、不调用 codexctl。
+        改了就重发该任务的摘要（所有窗口同步）。"""
+        s = self._get(sid)
+        if not isinstance(body, dict) or not isinstance(body.get("hidden"), bool):
+            raise ValueError("hidden 必须是 true 或 false")
+        if not isinstance(key, str) or not codextasks.KEY_RE.match(key):
+            raise OpError("没有这个 Codex 任务", code="not_found", status=404)
+        on = body["hidden"]
+        with s.lock:
+            before = s.codex.hidden.get(key)
+            res, h = s.codex.set_hidden(key, on)
+            if res == "not_found":
+                raise OpError("没有这个 Codex 任务", code="not_found", status=404)
+            if res == "active":
+                raise OpError("任务还没结束，不能从列表移除", code="active", status=409)
+            if before != h:
+                self._publish_codex_locked(s, key, [], None, False)
+        if before != h:
+            self._dirty.set()
+        return {"ok": True, "hidden": h}
+
+    def codex_ctl(self, sid, key, body) -> dict:
+        """POST /api/sessions/<sid>/codex/<key>/ctl：用户点「插话 / 排队 / 打断 / 回答」（SPEC §17.0 / §17.4）。
+        只由用户的 HTTP 请求触发；同一任务的操作串行；不做自动重试。"""
+        s = self._get(sid)
+        action, text, qid = codextasks.validate_ctl(body)   # ValueError → 400
+        aid = decision = None
+        if action == "approve":
+            aid, decision = codextasks.validate_approve(body)
+        if not isinstance(key, str) or not codextasks.KEY_RE.match(key):
+            raise OpError("没有这个 Codex 任务", code="not_found", status=404)
+        with s.lock:
+            t = s.codex.tasks.get(key)
+            if t is None:
+                raise OpError("没有这个 Codex 任务", code="not_found", status=404)
+            jobid, td, can = s.jobid, t.task_dir, t.can_ctl
+            if action == "answer" and qid not in {q["qid"] for q in t.pending()} and qid in t.answers:
+                raise OpError("%s 已经回答过" % qid, code="answered", status=409)
+            if action == "approve":
+                # 审批（§17.8）：必须是此刻待批的请求，决定必须在该请求允许的 decisions 里（绝不替用户选，只核对用户点的）
+                req = next((a for a in t.pending_approvals() if a["aid"] == aid), None)
+                if req is None:
+                    if aid in t.approval_done or aid in t.approvals:
+                        raise OpError("%s 已经决定过或已失效" % aid, code="decided", status=409)
+                    raise OpError("没有这个审批请求", code="not_found", status=404)
+                if decision not in req["decisions"]:
+                    raise ValueError("这个审批请求不接受「%s」" % decision)
+            lk = s.cx_locks.setdefault(key, threading.Lock())
+        if not can:
+            raise OpError("没找到 codexctl，只能查看", code="no_codexctl", status=503)
+        if not lk.acquire(timeout=self.cx_ctl_wait):
+            raise OpError("上一条 Codex 操作还没返回，请稍后再试", code="busy", status=409)
+        try:
+            try:
+                extra = {"aid": aid, "decision": decision} if action == "approve" else {}
+                res = self._req(jobid, "codex_ctl", timeout=codextasks_ctl_timeout(), sid=s.sid, task_dir=td,
+                                action=action, text=text, qid=qid, **extra)
+            except LinkNotReady:
+                raise
+            except OpError as e:
+                if e.api_code == "job_ended":
+                    raise OpError(str(e), code="job_ended", status=503) from None
+                if e.api_code == "remote_timeout":
+                    raise OpError("codexctl 超时", code="timeout", status=504) from None
+                raise OpError(str(e), code=e.api_code or "codexctl_failed", status=500) from None
+        finally:
+            lk.release()
+        status, out = codextasks.ctl_outcome(res, action, qid, aid)
+        if status != 200:
+            raise OpError(out.get("error") or "操作失败", code="codexctl_failed" if status == 500 else
+                          {409: "rejected", 404: "not_found", 503: "no_codexctl", 504: "timeout"}.get(status),
+                          status=status)
+        return out
+
     def _apply_session(self, s: _Session, data: dict) -> None:
         with s.lock:
             st = data.get("status")
@@ -1414,12 +1731,16 @@ class SessionManager:
             if isinstance(pid, int) and not isinstance(pid, bool):
                 s.claude_pid = pid
             cid = data.get("sessionId")
+            cx_push = False
             if isinstance(cid, str) and _UUID_RE.match(cid):
                 s.claude_session_id = cid
+                cx_push = self._note_cid_locked(s, cid)
             cwd = data.get("cwd")
             if isinstance(cwd, str) and cwd.startswith("/") and len(cwd) < 4096:
                 s.cwd = cwd
             self._derive_locked(s)
+        if cx_push:
+            self._cx_mark(s)
         self._note_session_key(s)
         self._emit_meta(s)
 
@@ -1645,6 +1966,7 @@ class SessionManager:
                 self.notifier.reset(s.sid)   # 重新 watch 的首帧只作提示音基线
                 try:
                     self._req(jobid, "watch", sid=s.sid, on=True, timeout=20)
+                    self._cx_mark(s, force=True)
                 except OpError as e:
                     log.info("恢复监视 %s 失败：%s", s.sid, e)
                 return
@@ -1672,6 +1994,7 @@ class SessionManager:
                 self.notifier.reset(s.sid)
                 try:
                     self._req(jobid, "watch", sid=s.sid, on=True, timeout=20)
+                    self._cx_mark(s, force=True)
                 except OpError as e:
                     log.info("恢复监视 %s 失败：%s（重连后会自动恢复）", s.sid, e)
         threading.Thread(target=go, name="ccr-rewatch-" + s.sid, daemon=True).start()
@@ -1708,8 +2031,12 @@ class SessionManager:
             dead_any = False
             for s in ss:
                 with s.lock:
-                    if not s.live() or s.starting:
-                        continue
+                    skip = not s.live() or s.starting
+                    exited = skip and not s.starting
+                if skip:
+                    if exited:
+                        self._cx_mark(s, force=True)   # 已退出的会话：连接还在就继续跟它的 Codex 任务（SPEC §17.3）
+                    continue
                 it = by_sid.get(s.sid)
                 if it is None:
                     self._mark_exited(s, None)
@@ -1736,6 +2063,7 @@ class SessionManager:
                     self._apply_session(s, it["session"])
                 try:
                     self._req(jobid, "watch", sid=s.sid, on=True, timeout=20)
+                    self._cx_mark(s, force=True)
                 except OpError as e:
                     self._notice(s, "warn", "重新监视会话失败：%s" % e)
             if dead_any:
@@ -2015,6 +2343,7 @@ class SessionManager:
                 s.error = None
             self.notifier.reset(s.sid)   # 启动后的首帧只作提示音基线
             self._req(jobid, "watch", sid=s.sid, on=True, timeout=20)
+            self._cx_mark(s, force=True)
             self._op_phase(s, op_id, "ready")
         except Exception as e:  # noqa: BLE001
             msg = str(e) or type(e).__name__
@@ -3375,6 +3704,11 @@ class SessionManager:
                 self._req(s.jobid, "watch", sid=sid, on=False, timeout=5)
             except Exception as e:  # noqa: BLE001
                 log.info("删除会话 %s：停止监视失败（%s）", sid, e)
+            try:
+                self._req(s.jobid, "codex_watch", sid=sid, on=False, timeout=5)   # 不再跟它的 Codex 任务
+            except Exception as e:  # noqa: BLE001
+                log.info("删除会话 %s：停止跟踪 Codex 任务失败（%s）", sid, e)
+        self._cx_sent.pop(sid, None)
         self.notifier.forget(sid)
         self._dirty.set()
         self._maybe_close_link(s.jobid)
@@ -3389,6 +3723,7 @@ class SessionManager:
             s.removed = True
             s.events.clear()
             s.sa_env = {}
+            s.cx_env = {}
             s.screen_env = None
             self._gseq += 1
             data = {"type": "removed"}
@@ -3440,6 +3775,7 @@ class SessionManager:
     def shutdown(self) -> None:
         """app 退出：**不关闭**远端 claude（keeper 保活），只关闭 link、保存状态。"""
         self._shutdown = True
+        self._cx_evt.set()
         with self._lock:
             links = list(self._links.values())
             ss = list(self._sessions.values())
@@ -3470,7 +3806,8 @@ class SessionManager:
             m.pop("op", None)
             return {"meta": m, "attached": bool(s.attached and not s.exited), "exited": bool(s.exited),
                     "seen_base": dict(s.seen_base), "done_pending": bool(s.done_pending),
-                    "activity": ccr_archive.dump(s)}
+                    "activity": ccr_archive.dump(s), "claude_session_ids": list(s.claude_ids),
+                    "codex_hidden": s.codex.dump_hidden()}
 
     def _persist_loop(self) -> None:
         while not self._persist_stop:
@@ -3556,6 +3893,12 @@ class SessionManager:
             s.title_user = False
         cid = m.get("claude_session_id")
         s.claude_session_id = cid if isinstance(cid, str) and _UUID_RE.match(cid) else None
+        ids = rec.get("claude_session_ids")
+        s.claude_ids = [x for x in ids if isinstance(x, str) and _UUID_RE.match(x)][-codextasks.MAX_IDS:] \
+            if isinstance(ids, list) else []
+        if s.claude_session_id and s.claude_session_id not in s.claude_ids:
+            s.claude_ids = (s.claude_ids + [s.claude_session_id])[-codextasks.MAX_IDS:]
+        s.codex.load_hidden(rec.get("codex_hidden"))   # 从 Codex 托盘列表移除的任务（§17.4；旧记录没有 → 空）
         for k in ("created_at", "last_activity"):
             v = m.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):

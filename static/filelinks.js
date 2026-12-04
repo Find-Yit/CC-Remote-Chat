@@ -4,7 +4,8 @@
 //     不像主机名（example.com/x）、不像版本号、不含省略段（…/ 或 .../）；带空格时只认绝对路径且每段都是普通名字；
 //   - markdown 链接 [x](path)：不是外部 scheme、不是 #锚点，像文件路径；
 //   - Bash 命令里的参数、Bash 输出里的绝对路径；
-//   - 相对路径按会话 cwd 解析。
+//   - 相对路径按所在条目的 cwd（没有时按会话 cwd）解析；不存在时再去候选位置找（pathfind.js：条目 / 会话目录、
+//     transcript 里提到过的以它结尾的绝对路径、出现过的其它 cwd）。
 // 本机会话：chip 经 /local/stat 确认存在后可点 → 右侧预览面板；服务器会话：点击 → 右侧面板预览服务器上的文件
 // （srvfiles.js，经 agent 只读取回；渲染时不发请求，点了才查）。
 // 另外识别 http://localhost:PORT/… 与 http://127.0.0.1:PORT/…（排除本 app 自己的端口），本机会话可"在面板中预览"。
@@ -12,6 +13,7 @@ import { h, icon, copyText, basename } from './dom.js';
 import { isLocal, statPath, openPanel, sessionCwd, toast, vizCtx, localOpen, rootOf } from './viz.js';
 import { chatImage } from './blobimg.js';
 import { isSrv } from './srvfiles.js';
+import { resolvePath, isRelative, pathCandidates, sessionStrings, recentCwds } from './pathfind.js';
 
 const POSITION_SUFFIX = /:\d+(?::\d+|-\d+)?$/;
 const POSITION_CAPTURE = /:(\d+)(?::(\d+)|-(\d+))?$/;
@@ -215,28 +217,8 @@ export function isPreviewableLocalUrl(u) {
 
 // ---------------------------------------------------------------- 路径解析
 
-function normalize(p) {
-  const abs = p.startsWith('/');
-  const parts = [];
-  for (const seg of p.split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') { if (parts.length && parts[parts.length - 1] !== '..') parts.pop(); else if (!abs) parts.push('..'); continue; }
-    parts.push(seg);
-  }
-  return (abs ? '/' : '') + parts.join('/');
-}
-
-/** 相对路径按 cwd 解析（cwd 也可以是 ~ 开头，交给后端展开） */
-export function resolvePath(raw, cwd) {
-  let p = String(raw ?? '').trim();
-  if (!p) return '';
-  if (p.startsWith('/')) return normalize(p);
-  if (p === '~' || p.startsWith('~/')) return '~' + (normalize(p.slice(1)) || '');
-  const base = String(cwd || '').replace(/\/+$/, '');
-  if (!base) return p;
-  if (base === '~' || base.startsWith('~/')) return '~' + normalize(base.slice(1) + '/' + p);
-  return normalize(base + '/' + p);
-}
+// normalize / resolvePath 在 pathfind.js（纯函数，node 单测），这里转出去保持原来的导入方式
+export { resolvePath };
 
 /** 显示用：在 cwd 下的路径显示相对路径 */
 export function displayPath(abs, cwd) {
@@ -247,14 +229,48 @@ export function displayPath(abs, cwd) {
 
 // ---------------------------------------------------------------- chip
 
+const altMemo = new WeakMap();   // 会话 -> {n, map}：同一批条目下同一个相对路径的候选只算一次
+
+/** 条目数（主时间线 + 子代理缓存）：变了就重新算候选 */
+function itemCount(r, s) {
+  let n = (r.items ? r.items.length : 0) + (s !== r && s.items ? s.items.length : 0);
+  if (r.subagents instanceof Map) for (const a of r.subagents.values()) n += a && a.entries ? a.entries.length : 0;
+  return n;
+}
+
+/**
+ * 相对路径 chip 的候选位置（主路径不存在时才调用；顺序见 pathfind.js / SPEC §10.3）。只在调用时扫 transcript（有字符上限），
+ * 结果按会话缓存到条目数变化为止。entryCwds = chip 所在条目自己的 cwd；renderCwd = 渲染时的会话 cwd。
+ */
+export function chipAlternates(s, rawPath, primary, entryCwds = [], renderCwd = '') {
+  if (!isRelative(rawPath) || !s) return [];
+  const r = rootOf(s);
+  const n = itemCount(r, s);
+  let m = altMemo.get(r);
+  if (!m || m.n !== n) { m = { n, map: new Map() }; altMemo.set(r, m); }
+  const key = [rawPath, primary, renderCwd, ...entryCwds].join('\n');
+  if (m.map.has(key)) return m.map.get(key);
+  const cwds = [...(s !== r ? recentCwds(s.cwdSeen) : []), ...recentCwds(r.cwdSeen)];
+  const list = pathCandidates({ rel: rawPath, primary, entryCwds, sessionCwds: [renderCwd, sessionCwd(r), r.meta && r.meta.cwd],
+    texts: () => sessionStrings(r, s !== r ? s : null), cwds });
+  if (m.map.size > 500) m.map.clear();
+  m.map.set(key, list);
+  return list;
+}
+
 /**
  * 文件 chip。本机会话：stat 确认存在 → 点击在右侧面板预览（目录 → 在 Finder 中显示）；不存在 → 灰色，点击复制路径。
- * 服务器会话：点击 → 右侧面板预览服务器文件（srvfiles.js）。opts.code = 渲染成行内代码样式（markdown 行内代码）；opts.label = 显示文字。
+ * 服务器会话：点击 → 右侧面板预览服务器文件（srvfiles.js）。opts.code = 渲染成行内代码样式（markdown 行内代码）；opts.label = 显示文字；
+ * opts.cwds = chip 所在条目自己的 cwd（条目 / 工具结果条目，绝对路径）：相对路径按第一个解析，没有时按会话 cwd。
+ * 相对路径按主路径找不到时（本机：stat 不存在；服务器：点开后面板里查不到）再查一次候选位置（chipAlternates），用第一个存在的。
  */
 export function fileChip(s, raw, opts = {}) {
   const pos = splitPosition(String(raw));
-  const cwd = sessionCwd(s);
+  const entryCwds = (opts.cwds || []).filter((c) => typeof c === 'string' && c.startsWith('/'));
+  const renderCwd = sessionCwd(s);
+  const cwd = entryCwds[0] || renderCwd;
   const abs = resolvePath(pos.path, cwd);
+  const alts = isRelative(pos.path) ? () => chipAlternates(s, pos.path, abs, entryCwds, renderCwd) : null;
   const local = isLocal(s);
   const srv = !local && isSrv(s);   // 服务器会话：点了才经 agent 查 / 取（§10.10）
   let label = opts.label != null ? opts.label : opts.code ? String(raw) : displayPath(abs, cwd) + (pos.line ? ':' + pos.line : '');
@@ -265,32 +281,52 @@ export function fileChip(s, raw, opts = {}) {
   opts.code ? null : icon(ic), label ? h('span', { class: 'fchip-t' }, label) : null);
   el.dataset.path = abs;
   let info = null;
+  let hit = null;          // 主路径不存在、在候选位置找到的路径
+  const altNote = () => '（' + abs + ' 不存在，这是在其它位置找到的）';
   if (local) {
-    statPath(s, abs).then((r) => {
+    statPath(s, abs).then(async (r) => {
+      let tried = 0;
+      if (!(r && r.exists) && alts) {
+        // 只对不存在的相对路径 chip：候选一次交给 statPath（同一批合并成一次 /local/stat）
+        const list = alts();
+        tried = list.length;
+        if (list.length) {
+          const rs = await Promise.all(list.map((p) => statPath(s, p)));
+          const k = rs.findIndex((x) => x && x.exists);
+          if (k >= 0) { hit = list[k]; r = rs[k]; }
+        }
+      }
       info = r;
       el.classList.remove('checking');
+      if (hit) { el.classList.add('alt'); el.dataset.path = (r && r.real) || hit; }
       if (r && r.exists && r.type === 'file' && r.ok) {
         el.classList.add('ok');
-        el.title = '在右侧面板预览：' + (r.real || abs);
+        el.title = '在右侧面板预览：' + (r.real || hit || abs) + (hit ? altNote() : '');
       } else if (r && r.exists && r.type === 'dir') {
         el.classList.add('ok', 'dir');
-        el.title = '在 Finder 中显示：' + (r.real || abs);
+        el.title = '在 Finder 中显示：' + (r.real || hit || abs) + (hit ? altNote() : '');
       } else {
         el.classList.add('missing');
-        el.title = (r && r.reason ? r.reason : '文件不存在') + '（点击复制路径）：' + abs;
+        el.title = (r && r.reason ? r.reason : '文件不存在') + '（点击复制路径）：' + (hit || abs) + (tried && !hit ? '（另试了 ' + tried + ' 个位置）' : '');
       }
     });
   }
   el.addEventListener('click', (e) => {
     e.stopPropagation();
     e.preventDefault();
-    if (srv) { openPanel(s, { kind: 'file', path: abs, line: pos.line || null }); return; }
-    if (local && info && info.exists && info.type === 'file' && info.ok) {
-      openPanel(s, { kind: 'file', path: info.real || abs, line: pos.line || null, info });
+    if (srv) {
+      // 服务器：面板 srvLoad 先查主路径，不存在再用一次 srvfile/stat 查候选（alts 到那时才算）；找到后 chip 也记下真实路径
+      openPanel(s, { kind: 'file', path: abs, line: pos.line || null, alts,
+        onResolve: (p) => { el.dataset.path = p; el.classList.add('alt'); el.title = '在右侧面板预览服务器上的文件：' + p + altNote(); } });
       return;
     }
-    if (local && info && info.exists && info.type === 'dir') { localOpen(s, info.real || abs, 'reveal'); return; }
-    const full = info && info.real ? info.real : abs;
+    const real = info && (info.real || hit);
+    if (local && info && info.exists && info.type === 'file' && info.ok) {
+      openPanel(s, { kind: 'file', path: real || abs, line: pos.line || null, info, altFrom: hit ? abs : null });
+      return;
+    }
+    if (local && info && info.exists && info.type === 'dir') { localOpen(s, real || abs, 'reveal'); return; }
+    const full = real || abs;
     copyText(full).then((ok) => toast(ok ? '已复制路径：' + full : '复制失败'));
   });
   return el;
@@ -305,19 +341,20 @@ export function urlPreviewButton(s, url) {
 }
 
 /** markdown 渲染上下文（markdown.js 的钩子）：行内代码路径 / 文件链接 / 本机图片 / localhost 链接 */
-export function markdownCtx(s) {
+export function markdownCtx(s, at = {}) {
   if (!s) return null;
+  const cwds = at && Array.isArray(at.cwds) ? at.cwds : [];   // 这段文字所在条目的 cwd（相对路径按它解析，§10.3）
   return {
     code(text) {
       const c = inlineCodePath(text);
-      return c ? fileChip(s, c, { code: true }) : null;
+      return c ? fileChip(s, c, { code: true, cwds }) : null;
     },
     link(raw, labelText, isImage) {
       const pos = markdownLinkPath(raw);
       if (!pos) return null;
       const target = pos.path + (pos.line ? ':' + pos.line : '');
-      if (isImage && IMAGE_EXT.test(pos.path) && isLocal(s)) return localImage(s, pos.path, labelText);
-      return fileChip(s, target, { label: labelText || undefined, icon: isImage ? 'image' : 'file' });
+      if (isImage && IMAGE_EXT.test(pos.path) && isLocal(s)) return localImage(s, pos.path, labelText, cwds);
+      return fileChip(s, target, { label: labelText || undefined, icon: isImage ? 'image' : 'file', cwds });
     },
     url(href, node) {
       const b = urlPreviewButton(s, href);
@@ -328,13 +365,14 @@ export function markdownCtx(s) {
 }
 
 /** 本机图片文件（markdown 图片 / 本轮新图片）：stat 后用 /preview 地址显示缩略图，点击灯箱 */
-export function localImage(s, rawPath, alt) {
-  const cwd = sessionCwd(s);
+export function localImage(s, rawPath, alt, cwds = []) {
+  const cwd = (cwds || []).find((c) => typeof c === 'string' && c.startsWith('/')) || sessionCwd(s);
   const abs = resolvePath(rawPath, cwd);
   const box = h('span', { class: 'limg' }, h('span', { class: 'cimg-why' }, alt || basename(abs)));
   statPath(s, abs).then((r) => {
     if (!(r && r.ok && r.url && r.kind === 'image')) {
-      box.replaceWith(fileChip(s, abs, { label: alt || undefined, icon: 'image' }));
+      // 不是图片 / 不存在：换成文件 chip（相对路径照样会去候选位置找）
+      box.replaceWith(fileChip(s, rawPath, { label: alt || undefined, icon: 'image', cwds }));
       return;
     }
     const img = chatImage(rootOf(s), null, { desc: { s: rootOf(s), url: r.url, name: basename(r.real || abs), path: r.real || abs }, alt: alt || basename(abs), cls: 'md-img' });

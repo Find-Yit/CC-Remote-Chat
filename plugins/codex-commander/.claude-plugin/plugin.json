@@ -1,0 +1,12 @@
+{
+  "name": "codex-commander",
+  "version": "1.0.0",
+  "description": "让 Claude Code 指挥 OpenAI Codex 干活：codexd 驱动经官方 codex app-server 一轮一轮跑 Codex，Claude 派活、回答提问、插话、验收；Codex 的审批只由用户决定。",
+  "author": {
+    "name": "CC Remote Chat"
+  },
+  "homepage": "https://github.com/Find-Yit/CC-Remote-Chat",
+  "repository": "https://github.com/Find-Yit/CC-Remote-Chat",
+  "license": "MIT",
+  "keywords": ["codex", "openai", "app-server", "orchestration"]
+}

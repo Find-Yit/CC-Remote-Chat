@@ -376,6 +376,28 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNone(SA.Tracker().apply_event("../x", None, [], True))
 
 
+    def test_background_command_notes_not_subagents(self):
+        """CLI 2.1.336 真机：Bash run_in_background 结束的 <task-notification>（summary = Background command "…"，没有 <result>）
+        不是子代理——不能凭空多出「子代理」（冒烟时一条会话多出 6 个）；真的 Agent 通知照常。"""
+        path = pathlib.Path(__file__).resolve().parent.parent / "fixtures" / "transcript_pasted_bg_2_1_336.jsonl"
+        ents = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        notes = [SA.parse_notification(SA.notification_text(e)) for e in ents if SA.notification_text(e)]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(SA.is_bg_command_note(notes[0]))
+        self.assertEqual((notes[0]["task_id"], notes[0]["status"]), ("bkt13gx2f", "completed"))
+        t = SA.Tracker()
+        self.assertEqual(t.absorb_main(ents), set())
+        self.assertEqual(t.counts(), {"running": 0, "total": 0})
+        self.assertFalse(SA.is_bg_command_note(SA.parse_notification(note_entry("ag", "tu")["message"]["content"])))
+        self.assertFalse(SA.is_bg_command_note(None))
+        # 同一个 tool-use-id 是 Agent 调用的（例如子代理的 summary 恰好像后台命令）→ 仍按子代理处理
+        t2 = SA.Tracker()
+        t2.absorb_main([{"type": "assistant", "uuid": "a", "message": {"content": [
+            {"type": "tool_use", "id": "tuX", "name": "Agent", "input": {"description": "d", "prompt": "p"}}]}}])
+        odd = note_entry("agX", "tuX")
+        odd["message"]["content"] = odd["message"]["content"].replace("<summary>", "<summary>Background command \"x\" completed")
+        self.assertIn("agX", t2.absorb_main([odd]))
+
 # ============================================================================ SessionManager
 class SessionSubagentTests(SessionBase):
     def feed(self, m, sid, ev):

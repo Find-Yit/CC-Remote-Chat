@@ -2,8 +2,9 @@
 按行 JSON 收发请求/响应/事件；断线指数退避重连；ensure_keeper 启动 tmux 常驻进程。
 
 真实模式：
-  ssh -T <复用参数> <host> "bash -lc 'exec srun --jobid=J --overlap -n1 -N1 -u -J ccr-agent python3 -I -u -c <源码>'"
-  （远端字符串逐层 shlex.quote；本地 shell=False；不传 env。）
+  ssh -T <复用参数> <host> "bash -lc 'exec srun --jobid=J --overlap -n1 -N1 -u -J ccr-agent python3 -I -u -c <BOOT> <b64>'"
+  （<b64> = 源码的 zlib + base64，BOOT 解压后在 __main__ 里 exec，sys.argv 复原成 ["-c"]；同 ccr/gpumon_remote.py。
+   源码原样传会超过单个参数 128 KiB 的上限。远端字符串逐层 shlex.quote；本地 shell=False；不传 env。）
 fake 模式（cfg["fake"]）：本地 python3 -I -u ccr/node_agent.py，环境变量 CCR_FAKE=1、HOME=<fake_home>、
   TMUX_TMPDIR=<fake_tmpdir>、CCR_CLAUDE_CMD=<python3 ccr/fake_tui.py>；keeper = 本机 tmux。
 本机模式（jobid == remote.LOCAL_JOBID，SPEC §9）：本地 python3 -I -u ccr/node_agent.py --local（argv 标志，
@@ -16,6 +17,7 @@ fake 模式（cfg["fake"]）：本地 python3 -I -u ccr/node_agent.py，环境�
 """
 from __future__ import annotations
 
+import base64
 import collections
 import itertools
 import json
@@ -30,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from typing import Callable, Optional
 
 from . import remote
@@ -48,6 +51,10 @@ LOCAL_AGENT_FLAG = "--local"   # node_agent 的本机模式（只经 argv 传递
 LOCAL_KEEPER_SHELL = "/bin/bash"   # macOS 自带 bash 3.2；keeper_script 只用 POSIX/bash 3.2 语法
 # 远端 sshd 用 `$SHELL -c <命令>` 执行，Linux 单个参数上限 MAX_ARG_STRLEN = 128 KiB
 MAX_REMOTE_COMMAND = 120 * 1024
+# 远端解压并执行 agent 源码（sys.argv[1] = zlib + base64，只含 [A-Za-z0-9+/=]，shlex.quote 不膨胀）；
+# 执行前把 sys.argv 复原成 ["-c"]（node_agent 按 argv 判断本机模式）
+AGENT_BOOT = ("import sys,zlib,base64;_b=sys.argv.pop(1);"
+              "exec(compile(zlib.decompress(base64.b64decode(_b)),'<ccr-agent>','exec'))")
 MAX_AGENT_LINE = 96 * 1024 * 1024   # agent 单行输出上限（最大的是 blob 响应：base64 ≤16MB + JSON 转义）
 # 允许空格：内置模式（dmg）的 tmux 在 "/Applications/CC Remote Chat.app/Contents/Resources/bin/tmux"；
 # 路径进 keeper 脚本前一律 shlex.quote，空格不会被 shell 拆开
@@ -86,6 +93,14 @@ def agent_source() -> str:
         _source_cache["src"] = AGENT_PATH.read_text(encoding="utf-8")
         _source_cache["key"] = key
     return _source_cache["src"]
+
+
+def agent_blob(src: str) -> str:
+    """agent 源码的 zlib + base64（远端由 AGENT_BOOT 解开）。"""
+    if _source_cache.get("blob_src") is not src:
+        _source_cache["blob"] = base64.b64encode(zlib.compress(src.encode("utf-8"), 9)).decode("ascii")
+        _source_cache["blob_src"] = src
+    return _source_cache["blob"]
 
 
 def validate_node(node) -> str:
@@ -135,8 +150,8 @@ def build_agent_remote_command(jobid, source: Optional[str] = None, node: Option
     src = agent_source() if source is None else source
     if "\x00" in src:
         raise ValueError("agent 源码不能包含 NUL")
-    inner = ("exec srun --jobid=%s --overlap -n1 -N1%s -u -J %s python3 -I -u -c %s"
-             % (j, _node_opt(node), AGENT_STEP, shlex.quote(src)))
+    inner = ("exec srun --jobid=%s --overlap -n1 -N1%s -u -J %s python3 -I -u -c %s %s"
+             % (j, _node_opt(node), AGENT_STEP, shlex.quote(AGENT_BOOT), agent_blob(src)))
     cmd = "bash -lc " + shlex.quote(inner)
     if len(cmd.encode("utf-8")) > MAX_REMOTE_COMMAND:
         raise ValueError("agent 远端命令过长（%d 字节）" % len(cmd.encode("utf-8")))
@@ -266,6 +281,9 @@ def fake_env(cfg: dict, local: bool = False) -> dict:
         "CCR_CLAUDE_CMD": shlex.join([sys.executable] + py_flags(unbuffered=False) + [str(FAKE_TUI_PATH)]),
         "CCR_FAKE_TMUX": _fake_tmux(cfg),
     })
+    for k in ("CCR_FAKE_CODEX", "CCR_FAKE_CODEX_SPEED", "CCR_FAKE_CODEX_HISTORY"):   # fake 的 Codex 演示任务（SPEC §17.3）
+        if os.environ.get(k):
+            env[k] = os.environ[k]
     extra = cfg.get("fake_env") or {}
     if isinstance(extra, dict):
         for k, v in extra.items():

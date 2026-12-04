@@ -49,8 +49,8 @@ _DROP_TAGS = ("system-reminder", "command-message", "local-command-stdout", "loc
               "task-notification", "persisted-output", "ide_opened_file", "ide_selection")
 _DROP_RE = re.compile(r"<(" + "|".join(re.escape(t) for t in _DROP_TAGS) + r")(?:\s[^>]*)?>.*?</\1\s*>",
                       re.S)
-# 去掉标签本身、保留内容（如 <command-name>/foo</command-name> -> /foo）
-_TAG_RE = re.compile(r"</?(?:command-[A-Za-z0-9_-]+|bash-input|local-command-[A-Za-z0-9_-]+)(?:\s[^>]*)?>")
+# 去掉标签本身、保留内容（如 <command-name>/foo</command-name> -> /foo；CLI 2.1.336 长粘贴的 <pasted_content id="…">…</pasted_content id="…">）
+_TAG_RE = re.compile(r"</?(?:command-[A-Za-z0-9_-]+|bash-input|local-command-[A-Za-z0-9_-]+|pasted_content)(?:\s[^>]*)?>")
 _UNCLOSED_RE = re.compile(r"<(?:" + "|".join(re.escape(t) for t in _DROP_TAGS) + r")(?:\s[^>]*)?>.*\Z", re.S)
 _WS_RE = re.compile(r"\s+")
 _SKIP_PREFIXES = ("[Request interrupted", "Caveat: The messages below")

@@ -48,12 +48,14 @@ From Claude Code's point of view, you are simply using interactive `claude` in a
 
 **Sessions**
 - Sub-agent tray, plus a history browser with one-click `--resume`.
+- Codex tasks (optional): when Claude drives OpenAI Codex through codexd, watch Codex work, steer it, answer its questions and approve its actions from the chat — see "Let Claude drive Codex" below.
 - Closing the window, quitting the app or losing ssh does not stop `claude`; the app reattaches next time.
 
 **Extras**
 - Notification sounds when a turn finishes or when you need to act.
 - Sidebar shows Claude Code's own session titles (/rename > auto title > first prompt), supports manual ordering (drag / right-click), highlights sessions with an unseen reply (red) or waiting for approval (yellow); unread count in the window title and Dock badge.
 - A bar under the input box: model / effort, permission mode (Shift+Tab works too), context, cost (from your own statusline) and tok/s.
+- GPU monitor (server mode): a **GPU** button in the sidebar opens a panel with utilisation, memory, temperature, power and charts for every GPU in your jobs, and alerts you when a GPU has been idle too long (configurable, 0 = off).
 - Optional per-session API key (via `claude --settings <file>`).
 - A native macOS app (Swift + WKWebView).
 - Updates for the dmg build: when a new version is out, a banner offers "Update now" (it waits until sessions are idle and checks the signature; never updates silently).
@@ -177,6 +179,27 @@ Mac ──ssh <alias>──▶ login node ──srun --jobid=<J> --overlap──
 - **tmux socket**: `/tmp/tmux-<uid>/ccr`.
 - **Slurm steps**: `ccr-keeper` and `ccr-agent`.
 - **Key files**: only if you pick an API key, 0600 files in `~/.cc-remote-chat/keys/`.
+- **GPU monitor**: while it is in use (the GPU panel or idle alerts), a `ccr-gpumon` step in each running GPU job and a `ccr-gpumon-supervisor` process on the login node; they are cleaned up when the app quits.
+
+## Let Claude drive Codex (optional)
+
+The companion Claude Code plugin **codex-commander** (in `plugins/codex-commander/` of this repo) lets Claude hand work to OpenAI Codex: Claude assigns tasks, answers Codex's questions, steers and reviews, while Codex runs turn by turn through the official `codex app-server`. Together with CC Remote Chat:
+
+- Codex tasks started by Claude show up as task cards in the chat; open the **Codex** panel on the right to follow Codex live (reasoning, commands, edits, reports).
+- You can steer it, queue the next instruction, interrupt it, or answer Codex's questions yourself.
+- When Codex asks for permission to run a command or edit files, an **approval card appears that only you can click** — neither Claude nor the driver can approve on your behalf. Tasks waiting for you are highlighted in the sidebar, with a sound and a system notification.
+
+**Requirements**: Codex CLI 0.163 or later, installed and logged in (`codex` works in your terminal); python3 3.9 or later.
+
+**Install**: in `claude`, run
+
+```
+/plugin marketplace add Find-Yit/CC-Remote-Chat
+/plugin install codex-commander@cc-remote-chat
+/codex-commander:setup
+```
+
+`setup` only installs the codexd driver into `~/.codexd/` (command `~/.codexd/bin/codexctl`). The plugin has no hooks and does not change your Claude Code or Codex configuration, PATH or shell files; Codex's model, sandbox and approval settings follow your own Codex config (`~/.codex/config.toml`). For server sessions, install it the same way in `claude` on the server. You can check the install status in CC Remote Chat under **设置 → Codex 协作** (Settings → Codex).
 
 ## Configuration
 
@@ -190,6 +213,8 @@ Settings live in `~/.cc-remote-chat/config.json` and are mostly edited in the UI
 | `ssh_multiplex` | `true` | Reuse ssh connections. |
 | `extra_srun_args` | `""` | Extra srun flags. Only `--gres --gpus --gpus-per-node --gpus-per-task --cpus-per-task --cpus-per-gpu --mem --mem-per-cpu --mem-per-gpu --time --cpu-bind --gpu-bind` are allowed, written as `--flag=value`. |
 | `notify_*` | on, `Blow` | Notification sounds. |
+| `gpu_idle_alert_min` | `20` | GPU monitor: alert when a GPU has been idle this many minutes (5–240); `0` turns background alerts off. |
+| `gpu_gpm` | `true` | Whether the GPU monitor collects GPM metrics such as tensor-core activity (turn off while profiling in your job). |
 
 Command line:
 

@@ -33,6 +33,8 @@ import { ImageTray, DropOverlay, transferInfo, dragHasFiles, trayModel, dropHint
 import { openLightbox, lightboxOpen, closeLightbox } from '/static/lightbox.js';
 import { isSrv, _setDownloader, SRV_TEXT_HEAD } from '/static/srvfiles.js';
 import { decodeText, _setGbSupport } from '/static/textdecode.js';
+import * as FL from '/static/filelinks.js';     // 相对路径 chip 的候选位置（第 14p 节）
+import * as PF from '/static/pathfind.js';
 import { Completer, CompleteCache, atSafeTail } from '/static/complete.js';
 import { TodoPin } from '/static/todopin.js';
 import { DraftStore } from '/static/drafts.js';
@@ -43,6 +45,7 @@ import * as MT from '/static/mdtable.js';       // 表格复制
 import * as CW from '/static/chatwidth.js';     // 聊天宽度
 import * as SBW from '/static/sidebarwidth.js'; // 侧栏宽度可拖动（第 14o 节）
 import { renderPatch } from '/static/tools.js';
+import { gpuChecks, gpuDemo } from '/static/dev/fixture_gpu.js';   // GPU 监控（第 14q 节；工具栏「GPU 示例」）
 
 const $ = (id) => document.getElementById(id);
 const SID = 'sfixture00001';
@@ -592,6 +595,9 @@ async function autoTest() {
   log('== 14d. /context 卡片与命令输出的 ANSI 颜色（ctxcard.js：真机 transcript、用量条、分类、小节、原文上色与网格对齐、浅色 / 深色）');
   await contextChecks();
 
+  log('== 14d2. 粘贴的内容与后台命令通知（CLI 2.1.336 真机 transcript：<pasted_content> 折叠块、行数 / 字数、↑/↓ 历史 / 小格子 / 复制 / 查找按去掉标签的文字；Bash run_in_background 的结束通知 = 「后台命令已结束」、不是子代理）');
+  await pastedBgChecks();
+
   log('== 14e. 子代理被停止（CLI 2.1.332：TaskStop / 用户停止后托盘立即移除、Agent 卡与通知行「已终止」；回复中途吸收的 attachment 通知）');
   await subStopChecks();
 
@@ -607,10 +613,12 @@ async function autoTest() {
   log('== 14i. 侧栏：项目与聊天（projects.js：显式归属、按 运行位置 + cwd 归组、顺序与拖动落地、聚合状态、标题行的颜色 / 折叠 / 截断 / 「+」、浅色 / 深色）');
   await projectChecks();
 
-  log('== 14s. 系统通知与防休眠（sysnotify.js / keepawake.js：设置里的两个开关、只在点开关时请求授权、stub 掉原生 handler 核对调用时机与内容、点通知打开会话、状态文字、浅色 / 深色）');
+  log('== 14s. 系统通知与防休眠（sysnotify.js / keepawake.js：设置里的两个开关、只在点开关时请求授权、程序坞角标一行（只在点按钮时 op=badge）、stub 掉原生 handler 核对调用时机与内容、点通知打开会话、状态文字、浅色 / 深色）');
   await sysChecks();
   log('== 14j. 服务器会话的文件预览与下载、GB18030 文本（srvfiles.js / textdecode.js：点了才查、加载中 / 失败 / 重试、各类文件、超限、下载、编码标签、本机 GBK、浅色 / 深色）');
   await srvFileChecks();
+  log('== 14p. 相对路径文件 chip 的候选位置（pathfind.js：条目 cwd / 会话目录 / transcript 里的完整路径 / 出现过的 cwd；服务器点了才查一次、本机不存在时再查一次、下载、试过的位置、历史预览）');
+  await altPathChecks();
   log('== 14k. 输入框：/ 命令与 @ 文件补全、置顶任务清单（真机 2.1.332 TaskCreate / TaskUpdate）、草稿存 localStorage（complete.js / todopin.js / drafts.js）');
   await composerChecks();
   log('== 14l. 时间线工具（finder.js 会话内查找 · toolview.js 工具调用显示档位 · quote.js 引用回复 · mdtable.js 表格复制 · chatwidth.js 聊天宽度）');
@@ -621,6 +629,10 @@ async function autoTest() {
   await sidebarWidthChecks();
   log('== 14n. 项目「+」直接用项目目录（projdir.js）· 没配置服务器时隐藏作业号（serverui.js）· 自动归档的设置 / 提示 /「已归档」（autoarchive.js）');
   await sbxChecks();
+
+  log('== 14q. GPU 监控（gpumon.js / gpudata.js：侧栏按钮与角标、右侧面板、卡片各项与颜色阈值、迷你曲线与增量合并、折叠 / 静音 / 刷新、空闲提醒（基线、去重、页面内提示、系统通知、点通知打开）、出错 / 启动中 / 空状态、设置一节、浅色 / 深色）');
+  await gpuChecks({ check, log, click, raf, sleep, record, rgbaOf, over, contrast, settingsDialog, topDialog,
+    gestureOn: () => { gesture++; }, gestureOff: () => { gesture--; } });
 
   log('== 15. 红线 / 控制台');
   check(calls.every((c) => c.gesture), '所有请求都发生在用户点击中（共 ' + calls.length + ' 个）');
@@ -2360,6 +2372,68 @@ async function changesChecks() {
   check(calls.length === nCalls && vizStatCalls === nStat && fetches === 0, '改动栏没有发出任何请求（按键 / stat / fetch 都是 0）');
 }
 
+// ---------- 粘贴的内容 / 后台命令通知（pasted.js / bgtask.js；SPEC §7「粘贴的内容」「后台命令的结束通知」） ----------
+// 真机 transcript（CLI 2.1.336 冒烟会话，fixtures/transcript_pasted_bg_2_1_336.jsonl）：两条整段粘贴的用户消息、
+// 一条 Bash run_in_background（描述 "Wait for any task event"）+ 它的 <task-notification>（summary = Background command "…" completed (exit code 0)）。
+async function pastedBgChecks() {
+  const n0 = calls.length;
+  let ents = [];
+  try { ents = (await fetchText('/fixtures/transcript_pasted_bg_2_1_336.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch (e) { log(String(e.message || e), 'bad'); }
+  pushTranscript(ents, true);
+  await raf(); flushNow(s);
+  const users = qa('.k-user');
+  const blocks = qa('.k-user details.paste-block');
+  check(users.length === 2 && blocks.length === 2 && blocks.every((d) => !d.open), '两条粘贴消息：各一个「粘贴的内容」块，默认折叠');
+  check(!users.some((u) => /pasted_content/.test(u.textContent)), '气泡里不露出 <pasted_content> 标签');
+  const metas = blocks.map((d) => d.querySelector('.paste-meta').textContent);
+  check(blocks.every((d) => d.querySelector('.paste-title').textContent === '粘贴的内容') && metas.every((m) => /^\d+ 行 · \d+ 字$/.test(m)),
+    '块头部：「粘贴的内容」+ 行数 · 字数（' + metas.join(' / ') + '）');
+  const pt = blocks[0].querySelector('.paste-text');
+  check(pt && !pt.checkVisibility(), '折叠时正文不显示');
+  const uItems = s.items.filter((it) => it.kind === 'user');
+  check(uItems.length === 2 && uItems[0].text.startsWith('这是一次 codexd 冒烟测试') && uItems.every((it) => !it.text.includes('pasted_content')),
+    '条目文字 = 去掉标签的粘贴原文（复制按钮 / 待出现对账都按它）');
+  const P = promptsFromItems(s.items);
+  check(P.length === 2 && P[1].startsWith('第二个冒烟任务') && !P.some((x) => x.includes('<pasted')), '↑/↓ 历史：2 条，没有标签');
+  check(minimapEntries(s.items).length === 2 && !minimapEntries(s.items).some((e) => /<pasted/.test(e.item.text)), '左侧小格子：每条一格，预览不带标签');
+  blocks[0].querySelector('summary').click();
+  await raf();
+  check(blocks[0].open && pt.getBoundingClientRect().height > 40 && /hello_smoke/.test(pt.textContent), '点头部展开：显示粘贴的原文');
+  flushNow(s); await raf();
+  // 后台命令的结束通知
+  const notes = qa('.k-subnote');
+  const nt = notes.map((x) => x.textContent.trim());
+  check(notes.length === 1 && notes[0].classList.contains('bg-note') && notes[0].classList.contains('tone-ok') && nt[0] === '后台命令已结束：Wait for any task event（退出码 0）',
+    '通知行：「后台命令已结束：Wait for any task event（退出码 0）」（' + nt.join(' | ') + '）');
+  check(!nt.some((x) => /子代理|查看过程|Background command/.test(x)) && !notes[0].querySelector('button'), '不当成子代理：没有「子代理「…」」「查看过程」、没有按钮');
+  const card = qa('.k-tool').find((x) => /codexctl wait --any|Wait for any task event/.test(x.textContent));
+  const st = card && card.querySelector('.tool-st');
+  check(!!st && st.textContent.includes('后台已结束（退出码 0）'), 'Bash 卡状态：后台已结束（退出码 0）（' + (st && st.textContent) + '）');
+  check(!(s.subagents && s.subagents.size), '前端不多出子代理');
+  // 查找：命中折叠块里的文字 → 自动展开那个块
+  blocks[0].open = false;
+  await raf();
+  const F = fxFind;
+  F.open('');
+  F.input.value = 'hello_two';
+  F.input.dispatchEvent(new Event('input', { bubbles: true }));
+  await sleep(140); await raf(); await raf();
+  const b2 = qa('.k-user details.paste-block')[1];
+  const note1 = F.note.hidden ? '' : F.note.textContent;
+  check(F.matches.length === 3 && b2 && !b2.open && F.pending && /在折叠的「粘贴的内容」里（按 Enter 展开）/.test(note1),
+    '⌘F 查「hello_two」：命中第二条的粘贴原文 3 处；边输入边找时不展开，提示「按 Enter 展开」（' + note1 + '）');
+  F.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await raf(); await raf();
+  const r = (() => { const x = CSS.highlights && CSS.highlights.get(FD.FIND_HL_ACTIVE); if (!x) return null; for (const y of x) return y; return null; })();
+  check(b2.open && r && r.toString() === 'hello_two' && /已展开/.test(F.note.textContent), 'Enter：展开那个粘贴块并高亮当前那一处（' + F.note.textContent + '）');
+  F.input.value = '粘贴的内容';
+  F.input.dispatchEvent(new Event('input', { bubbles: true }));
+  await sleep(140); await raf();
+  check(F.matches.length === 0, '块头部的「粘贴的内容」/ 行数不算命中');
+  F.close();
+  check(calls.length === n0, '本节没有发请求');
+}
+
 // ---------- /context 卡片（ctxcard.js） ----------
 // 真机 transcript（CLI 2.1.331，fixtures/transcript_context_*.jsonl）：<local-command-stdout> 带 ANSI 颜色码与 ⛁ ⛀ ⛶ ⛝ 网格。
 async function contextChecks() {
@@ -3576,6 +3650,8 @@ async function sysChecks() {
   let { p, sd } = await openSettings();
   const sysBox = sd.querySelector('input[name=sys_notify]');
   check(sysBox && sysBox.disabled && sd.querySelector('.sysn-hint').textContent.includes('原生窗口'), '设置：系统通知在浏览器里显示为不可用（说明只在 Mac 的原生窗口里可用）');
+  check(sd.querySelector('.sysn-badge') && sd.querySelector('.sysn-badge').hidden && sd.querySelector('.sysn-badge').offsetHeight === 0,
+    '设置：「程序坞角标」一行在浏览器里不显示（只在原生窗口里有）');
   const kaBox = sd.querySelector('input[name=keep_awake]');
   const kaSt = sd.querySelector('.ka-status');
   check(kaBox && kaBox.checked && !kaBox.disabled, '设置：防休眠开关默认打开');
@@ -3621,9 +3697,15 @@ async function sysChecks() {
   // 2) 原生窗口（stub 掉 handler）：打开设置只查状态；点开关才 op=enable（原生壳这时才请求授权）
   const msgs = [];
   let reply = { available: true, enabled: false, auth: 'notDetermined' };
+  let badgeReply = null;   // op=badge 的回包；null = 老原生壳（不认这个 op，reject）
+  let badgeGate = null;    // op=badge 挂起，直到 resolve（核对进行中的提示与防连点）
   window.webkit = { messageHandlers: { ccrNotify: { postMessage: (m) => {
     msgs.push({ m: JSON.parse(JSON.stringify(m)), gesture: gesture > 0 });
     if (m.op === 'enable') reply = m.on ? { available: true, enabled: true, auth: 'authorized' } : { ...reply, enabled: false };
+    if (m.op === 'badge') {
+      if (!badgeReply) return Promise.reject(new Error('unknown op'));
+      return (badgeGate ? badgeGate.p : Promise.resolve()).then(() => { reply = { ...badgeReply }; return { ...reply }; });
+    }
     return Promise.resolve(m.op === 'post' || m.op === 'clear' ? { ok: true } : { ...reply });
   } } } };
   try {
@@ -3650,6 +3732,85 @@ async function sysChecks() {
     if (th && prevTheme) { th.set(prevTheme, { persist: false }); await raf(); }
     const warnDot = getComputedStyle(hint, '::before').backgroundColor;
     check(wr.every((r) => r >= 4.5) && rgbaOf(warnDot).a > 0, '浅色 / 深色：拒绝时的提示文字对比度 ≥ 4.5、前面是琥珀色圆点（' + wr.map((r) => r.toFixed(1)).join(' / ') + '）');
+    const bRowD = sd.querySelector('.sysn-badge');
+    const bBtnD = bRowD.querySelector('button[data-act=badge]');
+    check(!bRowD.hidden && bRowD.offsetHeight > 0 && bRowD.querySelector('.sysn-badge-hint').textContent.includes('不允许本应用发通知')
+      && bRowD.querySelector('.sysn-badge-hint').classList.contains('warn') && !bBtnD.hidden && bBtnD.textContent === '打开系统设置',
+      '程序坞角标（通知被拒绝）：说明角标也不显示，按钮「打开系统设置」');
+    await closeSettings(sd, p);
+
+    // 2b) 程序坞角标一行：按 auth / badge 显示说明与按钮；按钮发 op=badge（只由点击触发、防连点），回包后刷新这一行
+    const badgeEls = () => { const row = sd.querySelector('.sysn-badge'); return { row, btn: row.querySelector('button[data-act=badge]'), text: row.querySelector('.sysn-badge-hint') }; };
+    const badgeOps = () => msgs.filter((x) => x.m.op === 'badge');
+    // 没接入过通知中心（原生壳不查，auth / badge = unknown）
+    reply = { available: true, enabled: false, auth: 'unknown', badge: 'unknown' };
+    msgs.length = 0;
+    ({ p, sd } = await openSettings());
+    let be = badgeEls();
+    check(!be.row.hidden && be.row.offsetHeight > 0 && be.text.textContent.includes('通知授权后才显示程序坞图标上的数字') && be.text.textContent.includes('不用管')
+      && !be.text.classList.contains('warn') && !be.btn.hidden && be.btn.textContent === '允许显示角标' && !be.btn.disabled,
+      '程序坞角标（unknown，原生壳还没接入通知中心）：说明 macOS 要求通知授权、看得到数字就不用管；按钮「允许显示角标」');
+    check(sd.querySelector('.sysn-hint').textContent.includes('授权框'), '横幅开关的说明：auth unknown 按「第一次打开时会弹授权框」');
+    check(badgeOps().length === 0 && msgs.every((x) => x.m.op === 'status'), '打开设置不发 op=badge');
+    const bbr = be.btn.getBoundingClientRect(), brr = be.row.getBoundingClientRect();
+    check(bbr.width > 0 && bbr.right <= brr.right + 0.5 && bbr.height >= 24, '「允许显示角标」按钮在这一行右侧、完整可见（' + Math.round(bbr.width) + '×' + Math.round(bbr.height) + '）');
+    const bc = [];
+    for (const t of ['light', 'dark']) { if (th) { th.set(t, { persist: false }); await raf(); } bc.push(ratioOf(be.text), ratioOf(be.btn)); }
+    if (th && prevTheme) { th.set(prevTheme, { persist: false }); await raf(); }
+    check(bc.every((r) => r >= 4.5), '浅色 / 深色：角标说明与按钮文字对比度 ≥ 4.5（' + bc.map((r) => r.toFixed(1)).join(' / ') + '）');
+    // 点按钮：挂起期间显示「在授权框里点允许、只授权不弹横幅」，按钮禁用；再点不会再发
+    let gateRes;
+    badgeGate = { p: new Promise((res) => { gateRes = res; }) };
+    badgeReply = { available: true, enabled: false, auth: 'authorized', badge: 'enabled' };
+    await click(be.btn, '程序坞角标 · 允许显示角标');
+    check(be.text.textContent.includes('授权框里点「允许」') && be.text.textContent.includes('不会因此弹通知横幅') && be.btn.disabled,
+      '点「允许显示角标」：提示在系统授权框里点「允许」、只授权不弹横幅；进行中按钮禁用');
+    gesture++; be.btn.click(); be.btn.dispatchEvent(new MouseEvent('click')); gesture--;
+    await sleep(20);
+    check(badgeOps().length === 1 && badgeOps()[0].gesture && Object.keys(badgeOps()[0].m).length === 1, '防连点：只发一次 op=badge（点击触发，消息只有 op）');
+    gateRes(); badgeGate = null;
+    await sleep(40);
+    be = badgeEls();
+    const boxB = sd.querySelector('input[name=sys_notify]');
+    check(be.text.textContent.includes('新回复 + 待处理') && be.btn.hidden && !be.text.classList.contains('warn') && !boxB.checked,
+      '授权回来（badge enabled）：说明「程序坞图标上会显示需要你看的会话数」、没有按钮；横幅开关仍关着（只授权）');
+    await closeSettings(sd, p);
+    // 已授权但角标在系统设置里关着
+    reply = { available: true, enabled: true, auth: 'authorized', badge: 'disabled' };
+    ({ p, sd } = await openSettings());
+    be = badgeEls();
+    check(be.text.textContent.includes('系统设置里关着') && be.text.textContent.includes('标记应用程序图标') && be.text.classList.contains('warn')
+      && be.btn.textContent === '打开系统设置' && !be.btn.hidden, '程序坞角标（已授权、角标关着）：说明在系统设置里关着，按钮「打开系统设置」');
+    msgs.length = 0;
+    badgeReply = { available: true, enabled: true, auth: 'authorized', badge: 'disabled' };
+    badgeGate = { p: new Promise((res) => { gateRes = res; }) };
+    await click(be.btn, '程序坞角标 · 打开系统设置');
+    check(be.text.textContent.includes('「通知 → CC Remote Chat」里打开「标记应用程序图标」'), '点「打开系统设置」：提示到「通知 → CC Remote Chat」里打开「标记应用程序图标」');
+    gateRes(); badgeGate = null;
+    await sleep(40);
+    check(badgeOps().length === 1 && be.text.textContent.includes('系统设置里关着'), '回包后（仍关着）恢复说明');
+    // 从系统设置切回来（窗口 focus）：重新读一次状态
+    reply = { available: true, enabled: true, auth: 'authorized', badge: 'enabled' };
+    msgs.length = 0;
+    window.dispatchEvent(new Event('focus'));
+    await sleep(40);
+    check(msgs.length === 1 && msgs[0].m.op === 'status' && be.text.textContent.includes('新回复 + 待处理') && be.btn.hidden,
+      '窗口重新获得焦点（从系统设置切回来）：op=status 重读，角标已打开');
+    await closeSettings(sd, p);
+    msgs.length = 0;
+    window.dispatchEvent(new Event('focus'));
+    await sleep(20);
+    check(msgs.length === 0, '关掉设置弹窗后，窗口 focus 不再查询');
+    // 老原生壳：status 没有 badge 字段（当作 unknown），也不认 op=badge
+    reply = { available: true, enabled: false, auth: 'notDetermined' };
+    badgeReply = null;
+    ({ p, sd } = await openSettings());
+    be = badgeEls();
+    check(be.text.textContent.includes('还没授权') && be.text.classList.contains('warn') && be.btn.textContent === '允许显示角标',
+      '老原生壳（回包没有 badge）+ 没授权：按 unknown 处理，说明「还没授权」，按钮「允许显示角标」');
+    await click(be.btn, '程序坞角标 · 老原生壳');
+    await sleep(20);
+    check(be.text.textContent.includes('版本不支持') && !be.btn.disabled, '老原生壳不认 op=badge：提示更新 app，按钮恢复可点');
     await closeSettings(sd, p);
 
     // 3) 调用时机与内容：与 app.js 相同的 deps（前台 = 页面可见且有焦点）
@@ -4439,6 +4600,7 @@ $('fx-viz').addEventListener('click', () => {
   pushTranscript(vizEntries(), true);
   log('可视化示例：' + (s.localOverride ? '本机会话' : '服务器会话'));
 });
+$('fx-gpu').addEventListener('click', () => gpuDemo(document.querySelector('.fx-main')));
 $('fx-auto').addEventListener('click', () => { autoTest().catch((e) => { errors++; log('自测异常：' + (e && e.stack || e), 'bad'); }); });
 // 主题：用 theme.js（回放页只在本页生效、不写 localStorage）；?theme=light|dark|system 可直接指定
 {
@@ -4700,6 +4862,176 @@ async function srvFileChecks() {
     initViz({ api: vizApi, getConfig: () => ({}), toast: (t) => log('（toast）' + t), panel: vizPanel });
   }
   check(calls.length === nCalls, '服务器文件预览没有发出任何按键 / 操作请求');
+}
+
+// ---------- 14p. 相对路径文件 chip 的候选位置（pathfind.js / filelinks.chipAlternates，SPEC §10.3 / §10.10） ----------
+// 会话目录 = /home/demo/exp，claude 在 pilot / pilot/phase2 子目录里跑命令，回复（条目 cwd = 会话目录）里写的相对路径
+// 其实是相对 pilot 的。桩 api（srvfile/stat、local/stat）+ 桩 fetch（/fxalt/…），下载用 _setDownloader 截住；不连后端。
+async function altPathChecks() {
+  ensureVizPanel();
+  vizPanel.closeAll();
+  const nCalls = calls.length;
+  const AP = '/home/demo/exp';
+  const SUMM = AP + '/pilot/phase2/run/tools/summ.sh';
+  const REPORT = AP + '/pilot/phase2/run/report.md';
+  const files = { [SUMM]: 'echo summ\n', [REPORT]: '# 报告\n\n结果正文\n', '/x/xa/b.sh': 'not me\n' };
+  const st = { stat: [], fetches: [], dl: [], toasts: [], hold: null };
+  const entry = (p, local) => {
+    const body = files[p];
+    if (body == null) return { path: p, abs: p, exists: false, ok: false, reason: '文件不存在', remote: !local };
+    const url = '/fxalt/' + encodeURIComponent(p);
+    return { path: p, abs: p, real: p, exists: true, type: 'file', ok: true, kind: p.endsWith('.md') ? 'markdown' : 'text', size: body.length, mtime: 1, url,
+      download_url: url + '?download=1', too_large: false, downloadable: true, reason: null, remote: !local, openable: false, readable: true };
+  };
+  const altApi = {
+    token: '',
+    sessionPath: (sid, tail) => '/api/sessions/' + encodeURIComponent(sid) + tail,
+    post: async (path, body) => {
+      const local = path.endsWith('/local/stat');
+      if (!local && !path.endsWith('/srvfile/stat')) throw new Error('回放页不支持：' + path);
+      st.stat.push({ path, local, paths: body.paths, gesture: gesture > 0 });
+      if (st.hold) await st.hold.p;
+      return { results: (body.paths || []).map((p) => entry(p, local)) };
+    },
+  };
+  const origFetch = window.fetch;
+  window.fetch = async (url, opts) => {
+    const u = String(url);
+    if (!u.startsWith('/fxalt/')) return origFetch(url, opts);
+    st.fetches.push(u);
+    const p = decodeURIComponent(u.slice('/fxalt/'.length).split('?')[0]);
+    if (files[p] == null) return new Response(JSON.stringify({ error: '文件不存在' }), { status: 404 });
+    return new Response(SF_ENC.encode(files[p]), { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  };
+  _setDownloader((url, name) => st.dl.push({ url, name }));
+  initViz({ api: altApi, getConfig: () => ({}), toast: (t, lv) => { st.toasts.push({ t, lv }); log('（toast）' + t); }, panel: vizPanel });
+  const waitFor = async (pred, ms = 2000) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { if (pred()) return true; await sleep(20); } return !!pred(); };
+  const pv = () => document.querySelector('.pv');
+  const body = () => pv().querySelector('.pv-body');
+  const bar = () => pv().querySelector('.pv-bar');
+  const barBtn = (label) => [...bar().querySelectorAll('.pv-act')].find((b) => b.textContent.trim() === label);
+  const chipOf = (text) => qa('.k-text .fchip').find((c) => c.textContent.trim() === text);
+  const U = (i) => '00000000-0000-4000-8000-2' + String(i).padStart(11, '0');
+  const base = (i, type, cwd, extra) => ({ type, uuid: U(i), cwd, sessionId: '59dd443a-c637-4148-bf1c-fd720f2e5b1f', timestamp: new Date().toISOString(), ...extra });
+  const note = '<task-notification>\n<task-id>a1b2c3d4e5f6a7b8</task-id>\n<tool-use-id>toolu_alt1</tool-use-id>\n<status>completed</status>\n<summary>Agent "汇总" completed</summary>\n'
+    + '<result>写好了 ' + SUMM + '，跑完会生成报告。</result>\n</task-notification>';
+  const entries = () => [
+    base(1, 'user', AP, { message: { role: 'user', content: [{ type: 'text', text: '跑一下汇总' }] }, origin: { kind: 'human' }, promptSource: 'typed' }),
+    base(2, 'assistant', AP + '/pilot', { message: { id: 'msg_alt2', role: 'assistant', content: [{ type: 'tool_use', id: 'alt_b1', name: 'Bash', input: { command: 'cd phase2 && bash run/tools/summ.sh' } }], stop_reason: 'tool_use' } }),
+    base(3, 'user', AP + '/pilot/phase2', { message: { role: 'user', content: [{ tool_use_id: 'alt_b1', type: 'tool_result', content: 'ok' }] } }),
+    base(4, 'user', AP, { message: { role: 'user', content: note } }),
+    base(5, 'assistant', AP, { message: { id: 'msg_alt5', role: 'assistant', content: [{ type: 'text', text:
+      '脚本 `phase2/run/tools/summ.sh`，报告 `phase2/run/report.md`，`nowhere/x.md` 还没生成；`a/b.sh` 也没有（旧的在 /x/xa/b.sh，不是它）。' }], stop_reason: 'end_turn' } }),
+    base(6, 'system', AP, { subtype: 'turn_duration', durationMs: 900, content: '' }),
+  ];
+  try {
+    // ---- 服务器会话：渲染时不发请求
+    s.localOverride = false;
+    pushTranscript(entries(), true);
+    await raf(); flushNow(s);
+    await sleep(150);
+    const names = ['phase2/run/tools/summ.sh', 'phase2/run/report.md', 'nowhere/x.md', 'a/b.sh'];
+    const chips = names.map(chipOf);
+    check(chips.every((c) => c && c.classList.contains('srv')) && chips[0].dataset.path === AP + '/phase2/run/tools/summ.sh',
+      '服务器会话：相对路径 chip 按所在条目的 cwd 解析（' + (chips[0] && chips[0].dataset.path) + '）');
+    check(st.stat.length === 0 && st.fetches.length === 0, '渲染时不查任何服务器文件（候选也是点了才算）');
+    // ---- 点击：主路径不存在 → 一次 srvfile/stat 查全部候选 → 打开真实文件
+    await click(chips[0], 'summ.sh chip');
+    await waitFor(() => /echo summ/.test(body().textContent));
+    // 预览面板每 1.5 秒轮询打开着的文件（只查这一个已找到的真实路径）：不算在「点击后的查询」里（时序不定，回放页慢时会插进来）
+    const polls = (x) => x.paths.length === 1 && [SUMM, REPORT].includes(x.paths[0]);
+    const clickStats = () => st.stat.filter((x) => !polls(x));
+    const c2 = st.stat[1] ? st.stat[1].paths : [];
+    check(clickStats().length === 2 && st.stat[0].paths.length === 1 && st.stat[0].paths[0] === AP + '/phase2/run/tools/summ.sh'
+      && c2.length >= 2 && c2.length <= PF.MAX_CANDIDATES && c2.includes(SUMM) && !c2.includes(AP + '/phase2/run/tools/summ.sh'),
+    '点击后先查主路径（1 个），不存在再用一次 srvfile/stat 查全部候选（' + c2.length + ' 个，含 transcript 里的完整路径）');
+    check(/echo summ/.test(body().textContent), '在候选位置找到 → 正常加载内容');
+    const where = bar().querySelector('.pv-where');
+    check(!!where && where.title === SUMM && !!bar().querySelector('.pv-alt') && pv().querySelector('.pv-tab.on').title === SUMM,
+      '路径栏 / 标签显示真实绝对路径，并标「其它位置」（悬停说明原路径不存在）');
+    check(chips[0].dataset.path === SUMM && chips[0].classList.contains('alt') && chips[0].title.includes(SUMM), 'chip 记下真实路径（title 写上）');
+    // ---- 下载用真实路径
+    await click(barBtn('下载'), '下载');
+    await waitFor(() => st.dl.length === 1);
+    check(st.dl.length === 1 && st.dl[0].url === '/fxalt/' + encodeURIComponent(SUMM) + '?download=1' && st.dl[0].name === 'summ.sh', '「下载」用找到的真实路径');
+    // ---- 第 4 类：出现过的其它 cwd；标签还在加载时点「下载」也去候选位置找
+    st.hold = {}; st.hold.p = new Promise((r) => { st.hold.r = r; });
+    await click(chips[1], 'report.md chip');
+    await click(barBtn('下载'), '加载中点下载');
+    st.hold.r(); st.hold = null;
+    await waitFor(() => /结果正文/.test(body().textContent) && st.dl.length === 2);
+    check(/结果正文/.test(body().textContent) && bar().querySelector('.pv-where').title === REPORT, 'transcript 里没写完整路径：按出现过的 cwd（pilot）找到 report.md');
+    check(st.dl.length === 2 && st.dl[1].url === '/fxalt/' + encodeURIComponent(REPORT) + '?download=1', '标签还没查完时点「下载」：同样先查候选再下载真实文件');
+    // ---- 都不存在：说明 + 试过的位置（折叠）+ 重试 + 复制路径
+    const n0 = clickStats().length;
+    await click(chips[2], 'nowhere chip');
+    await waitFor(() => /文件不存在/.test(body().textContent));
+    const tried = body().querySelector('.pv-tried');
+    const triedN = tried ? tried.querySelectorAll('li').length : 0;
+    check(/文件不存在/.test(body().textContent) && !!tried && !tried.open && triedN >= 2 && /试过 \d+ 个位置/.test(tried.querySelector('summary').textContent)
+      && !!body().querySelector('.pv-retry') && [...body().querySelectorAll('button')].some((b) => /复制路径/.test(b.textContent)),
+    '全都不存在：「文件不存在」+ 折叠的「试过 ' + triedN + ' 个位置」+ 重试 + 复制路径');
+    check(clickStats().length - n0 === 2, '不存在时一共两次查询（主路径 + 一次候选）');
+    await click(chips[3], 'a/b.sh chip');
+    await waitFor(() => /文件不存在/.test(body().textContent) && body().querySelector('.pv-tried'));
+    const ab = [...body().querySelectorAll('.pv-tried li')].map((li) => li.textContent);
+    check(ab.length >= 2 && !ab.includes('/x/xa/b.sh') && /文件不存在/.test(body().textContent), 'a/b.sh 不会匹配 /x/xa/b.sh（不在段边界上）');
+    // 「其它位置」标签的对比度
+    await click(chips[0], 'summ.sh chip（已解析）');
+    await waitFor(() => bar().querySelector('.pv-alt'));
+    const th = window.ccrTheme;
+    const prevPref = th.pref();
+    const ratios = [];
+    const rgbOf = (c) => { const m = String(c).match(/^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/); return m ? { r: m[1] * 255, g: m[2] * 255, b: m[3] * 255, a: m[4] != null ? +m[4] : 1 } : rgbaOf(c); };
+    for (const mode of ['light', 'dark']) {
+      th.set(mode, { persist: false }); await raf();
+      const pageBg = rgbaOf(getComputedStyle(document.body).backgroundColor);
+      const pvBg = over(rgbaOf(getComputedStyle(pv()).backgroundColor), pageBg);
+      const el = bar().querySelector('.pv-alt');
+      const cs = getComputedStyle(el);
+      ratios.push(contrast(rgbOf(cs.color), over(rgbOf(cs.backgroundColor), pvBg)));
+    }
+    th.set(prevPref, { persist: false }); await raf();
+    check(ratios.every((r) => r >= 4.5), '「其它位置」标签浅色 / 深色对比度 ≥ 4.5（' + ratios.map((r) => r.toFixed(2)).join(' / ') + '）');
+    // ---- 本机会话：渲染时 stat，不存在的相对路径 chip 再查一次候选（同一批合并）
+    vizPanel.closeAll();
+    s.localOverride = true;
+    const nl = st.stat.length;
+    pushTranscript(entries(), true);
+    await raf(); flushNow(s);
+    const lchips = () => names.map(chipOf);
+    await waitFor(() => lchips().every((c) => c && !c.classList.contains('checking')));
+    const ls = st.stat.slice(nl);
+    const lc = lchips();
+    check(lc[0].classList.contains('ok') && lc[0].classList.contains('alt') && lc[0].dataset.path === SUMM && lc[0].title.includes(SUMM) && lc[0].title.includes('不存在'),
+      '本机：summ.sh 主路径不存在 → 在候选位置找到，chip 可点，title 写真实路径');
+    check(lc[1].classList.contains('ok') && lc[1].dataset.path === REPORT, '本机：report.md 按出现过的 cwd 找到');
+    check(lc[2].classList.contains('missing') && /另试了 \d+ 个位置/.test(lc[2].title) && lc[3].classList.contains('missing'), '本机：都不存在的仍灰显（title 写另试了几个位置）');
+    check(ls.length === 2 && ls.every((x) => x.local) && ls[1].paths.includes(SUMM) && ls[1].paths.length <= 4 * PF.MAX_CANDIDATES,
+      '本机：一共两次 /local/stat（渲染时的一批 + 不存在的相对路径的候选一批，' + ls.map((x) => x.paths.length).join(' + ') + ' 个）');
+    await click(lc[0], '本机 summ.sh chip');
+    await waitFor(() => /echo summ/.test(body().textContent));
+    check(/echo summ/.test(body().textContent) && bar().querySelector('.pv-where').title === SUMM && !!bar().querySelector('.pv-alt'), '本机：点开的是真实文件，路径栏标「其它位置」');
+    // Bash 卡片里的相对路径：按调用条目的 cwd（pilot）不存在，按工具结果条目的 cwd（pilot/phase2，cd 过）找到
+    await click(q('.k-tool .tool-head'), '展开 Bash 卡片');
+    await raf();
+    const bchip = () => qa('.k-tool .fchips .fchip').find((c) => /summ\.sh/.test(c.textContent));
+    await waitFor(() => bchip() && !bchip().classList.contains('checking'));
+    check(!!bchip() && bchip().classList.contains('ok') && bchip().dataset.path === SUMM, 'Bash 卡片：命令里的 run/tools/summ.sh 按工具结果条目的 cwd 找到');
+    // ---- 历史预览（hist:）：不发请求、不报错
+    const ns = st.stat.length;
+    const hs = { sid: 'hist:fx-alt', meta: { ...s.meta }, items: s.items, parent: null };
+    const hc = FL.fileChip(hs, 'phase2/run/tools/summ.sh', { cwds: [AP] });
+    await sleep(120);
+    check(hc.classList.contains('remote') && !hc.classList.contains('srv') && !hc.classList.contains('local') && st.stat.length === ns, '历史预览的 chip：只复制路径，不查任何候选');
+  } finally {
+    window.fetch = origFetch;
+    _setDownloader(null);
+    vizPanel.closeAll();
+    s.localOverride = null;
+    initViz({ api: vizApi, getConfig: () => ({}), toast: (t) => log('（toast）' + t), panel: vizPanel });
+  }
+  check(calls.length === nCalls, '候选位置查找没有发出任何按键 / 操作请求');
 }
 
 // ---------- 14n. 项目「+」直接用项目目录 · 没配置服务器时隐藏作业号 · 自动归档（projdir.js / serverui.js / autoarchive.js） ----------

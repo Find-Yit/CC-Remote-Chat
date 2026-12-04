@@ -1,5 +1,6 @@
 """AgentLink 测试：远端命令构造与引用（含真实 shell 执行）、keeper 命令、ensure_keeper 逻辑（mock），
 fake 模式端到端（本机 tmux + node_agent + fake_tui）、断线重连、超时、close 不留子进程/线程。"""
+import base64
 import json
 import os
 import pathlib
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from unittest import mock
 
 from ccr import agent_link, remote
@@ -31,14 +33,26 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(outer[:2], ["bash", "-lc"])
         self.assertEqual(len(outer), 3)
         inner = shlex.split(outer[2])
-        self.assertEqual(inner, ["exec", "srun", "--jobid=276403", "--overlap", "-n1", "-N1", "-u", "-J", "ccr-agent",
-                                 "python3", "-I", "-u", "-c", SRC])
+        self.assertEqual(inner[:-1], ["exec", "srun", "--jobid=276403", "--overlap", "-n1", "-N1", "-u", "-J",
+                                      "ccr-agent", "python3", "-I", "-u", "-c", agent_link.AGENT_BOOT])
+        # 源码经 zlib + base64 传（原样传会超过单个参数 128 KiB 的上限）；只含 base64 字符，解开等于源码
+        self.assertRegex(inner[-1], r"\A[A-Za-z0-9+/=]+\Z")
+        self.assertEqual(zlib.decompress(base64.b64decode(inner[-1])).decode("utf-8"), SRC)
         self.assertLess(len(cmd.encode()), agent_link.MAX_REMOTE_COMMAND)
         for bad in ("1;id", "$(id)", "1 2", "", "abc"):
             with self.assertRaises(ValueError):
                 agent_link.build_agent_remote_command(bad)
         with self.assertRaises(ValueError):
-            agent_link.build_agent_remote_command("1", "x" * 200000)
+            agent_link.build_agent_remote_command("1", base64.b64encode(os.urandom(150000)).decode())
+        with self.assertRaises(ValueError):
+            agent_link.build_agent_remote_command("1", "a\x00b")
+
+    def test_boot_restores_argv(self):
+        """BOOT 解开源码后在 __main__ 里执行，sys.argv 复原成 ["-c"]（node_agent 按 argv 判断本机模式）。"""
+        src = "import sys, json; print(json.dumps([__name__, sys.argv]))"
+        out = subprocess.run([sys.executable, "-I", "-c", agent_link.AGENT_BOOT, agent_link.agent_blob(src)],
+                             stdout=subprocess.PIPE, timeout=20, check=True).stdout
+        self.assertEqual(json.loads(out), ["__main__", ["-c"]])
         # 多节点作业：srun -w <节点>（单节点不加，命令同上）
         inner = shlex.split(shlex.split(agent_link.build_agent_remote_command("276403", node="gpu0001"))[2])
         self.assertEqual(inner[:11], ["exec", "srun", "--jobid=276403", "--overlap", "-n1", "-N1", "-w", "gpu0001",

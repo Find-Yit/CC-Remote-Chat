@@ -1,0 +1,114 @@
+{
+ "codexd_version": "1.0.0",
+ "calls": [
+  {
+   "note": "approve_in_claude_env",
+   "argv": [
+    "approve",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    "A1",
+    "accept"
+   ],
+   "rc": 2,
+   "stdout": "",
+   "stderr": "codexctl approve：审批只能由用户在 CC Remote Chat 里操作\n（当前环境有 CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_ENTRYPOINT，像是 Claude Code 在调用，Claude 不能代批。请在 CC Remote Chat 的 Codex 面板里点，或在你自己的终端里运行同一条命令）\n"
+  },
+  {
+   "note": "approve",
+   "argv": [
+    "approve",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    "A1",
+    "accept"
+   ],
+   "rc": 0,
+   "stdout": "已投放 /home/user/.codexd/approvals/genlink-770c9e9004/A1.json，记为 decisions.md U1\n",
+   "stderr": ""
+  },
+  {
+   "note": "approve_again",
+   "argv": [
+    "approve",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    "A1",
+    "decline"
+   ],
+   "rc": 3,
+   "stdout": "",
+   "stderr": "codexctl approve：A1 已经决定过（accept，用户），不能再改\n"
+  },
+  {
+   "note": "interrupt",
+   "argv": [
+    "interrupt",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    "先停一下，durfmt.py 先别改"
+   ],
+   "rc": 0,
+   "stdout": "已投放 /home/user/codexd_demo/tasks/genlink/run/ctl/interrupt，记为 decisions.md U2\n",
+   "stderr": ""
+  },
+  {
+   "note": "approve_expired",
+   "argv": [
+    "approve",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    "A2",
+    "accept"
+   ],
+   "rc": 3,
+   "stdout": "",
+   "stderr": "codexctl approve：A2 已经失效（expired，驱动），不能再改\n"
+  },
+  {
+   "note": "queue",
+   "argv": [
+    "queue",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    "继续：不改 durfmt.py，先把问题问清楚"
+   ],
+   "rc": 0,
+   "stdout": "已投放 /home/user/codexd_demo/tasks/genlink/run/ctl/queue-20261204T144507_412277-user.md，记为 decisions.md U3\n",
+   "stderr": ""
+  },
+  {
+   "note": "answer_user",
+   "argv": [
+    "answer",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    "Q1",
+    "秒"
+   ],
+   "rc": 0,
+   "stdout": "已回答 genlink Q1，记为 decisions.md U4\n",
+   "stderr": ""
+  },
+  {
+   "note": "steer",
+   "argv": [
+    "steer",
+    "--by",
+    "用户",
+    "/home/user/codexd_demo/tasks/genlink",
+    " -顺便把 README 也更新一下"
+   ],
+   "rc": 0,
+   "stdout": "已投放 /home/user/codexd_demo/tasks/genlink/run/ctl/steer-20261204T144509_358320-user.md，记为 decisions.md U5\n",
+   "stderr": ""
+  }
+ ]
+}

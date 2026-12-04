@@ -1,0 +1,59 @@
+{
+ "task_id": "sol_durfmt",
+ "round": 1,
+ "thread_id": "01a23ae7-ca8f-77d0-b990-7bef211503c4",
+ "model": "gpt-6.2-sol",
+ "effort": "high",
+ "profile": "proxy",
+ "plan_only": false,
+ "workdir": "/home/user/tasks/codex_driver_20261203/p3b_feed/pilot/wd_sol",
+ "started_at": "2026-12-03T15:56:35+08:00",
+ "error": null,
+ "consecutive_failures": 0,
+ "pending_questions": [
+  "Q1"
+ ],
+ "summary": null,
+ "outcome": null,
+ "files_modified": [],
+ "status": "waiting_answer",
+ "driver_pid": 3586468,
+ "driver_start": "128404623",
+ "turn_id": "01a23ae7-cbfd-7631-8869-32bec98a4e5b",
+ "current": "等待回答 Q1",
+ "last_event_at": "2026-12-03T15:57:26+08:00",
+ "updated_at": "2026-12-03T15:59:28+08:00",
+ "driver_pgid": 3586468,
+ "driver_host": "node01",
+ "driver_boot_id": "58333241-7242-44fb-8564-1aadf54d4e95",
+ "driver_slurm_job": "688013",
+ "driver_version": "0.1",
+ "exit_code": null,
+ "delivered_answers": [],
+ "subthreads": [],
+ "tokens": {
+  "total": 91928,
+  "last": 24031,
+  "context_window": 475000
+ },
+ "pending_tool_calls": [
+  {
+   "tool": "ask_commander",
+   "callId": "exec-3216725f-9e3a-4c98-b963-16658eb88af8",
+   "threadId": "01a23ae7-ca8f-77d0-b990-7bef211503c4",
+   "gen": 0,
+   "id": 3
+  }
+ ],
+ "supplement_used": false,
+ "waiting_job": null,
+ "report_path": null,
+ "prev_status": "starting",
+ "heartbeat_at": "2026-12-03T15:59:28+08:00",
+ "codex_home": "/home/user/.codexd/homes/sol_durfmt",
+ "sqlite_home": "/home/user/.codexd/homes/sol_durfmt/sqlite",
+ "channel_profile": "proxy",
+ "appserver_pid": 3586493,
+ "model_provider": "proxy",
+ "last_progress": "[2] 开始确认两项接口对非法输入的返回契约，等待指挥者选择后实现。"
+}

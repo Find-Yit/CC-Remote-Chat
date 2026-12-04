@@ -1,0 +1,21 @@
+{
+  "name": "cc-remote-chat",
+  "owner": {
+    "name": "CC Remote Chat"
+  },
+  "metadata": {
+    "description": "CC Remote Chat 附带的 Claude Code 插件",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "codex-commander",
+      "source": "./plugins/codex-commander",
+      "description": "让 Claude Code 指挥 OpenAI Codex 干活（codexd 驱动 + codexctl），Codex 的审批只由用户决定",
+      "version": "1.0.0",
+      "author": {
+        "name": "CC Remote Chat"
+      }
+    }
+  ]
+}

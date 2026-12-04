@@ -3,6 +3,7 @@
 // 只读 op 取回）访问；全部只在用户点击时发生（文件 chip、工具卡「预览」、「改动」栏「打开文件」、标签里的「刷新 / 下载」），
 // 渲染聊天记录时不发任何请求。预览上限 20MB、下载上限 512MB（后端 ccr/srvfiles.py）；
 // 远端慢 / 断线 / 作业结束时面板里显示「正在从服务器读取…」与失败原因 +「重试」。
+// 相对路径的 chip 按主路径查不到时，再用一次 srvfile/stat 查候选位置（srvResolve，候选由 filelinks.chipAlternates 在点击后才算）。
 import { h, icon, copyText, basename, fmtSize } from './dom.js';
 import { CREDENTIALS } from './api.js';
 import { vizCtx, toast, rootOf, isLocal } from './viz.js';
@@ -54,6 +55,28 @@ export async function srvStat(s, path, { force = false } = {}) {
   return x || null;
 }
 
+export const SRV_ALT_MAX = 24;            // 主路径不存在时一次最多查这么多个候选位置（后端 srvfile/stat 一次 ≤200）
+
+/**
+ * 查一个服务器文件；主路径不存在且给了候选（alts = 数组或 () => 数组，相对路径 chip 的候选位置，filelinks.chipAlternates）时，
+ * 再用**一次** srvfile/stat 查全部候选，取第一个存在的（文件或目录）。返回 {r, path, tried, alt}：
+ * path = 命中的路径（没命中 = 主路径），tried = 查过的全部路径（主路径在前），alt = 命中的是候选。链路问题抛 SrvError。
+ */
+export async function srvResolve(s, path, alts, { force = true } = {}) {
+  const r = await srvStat(s, path, { force });
+  if (r && r.exists) return { r, path, tried: [path], alt: false };
+  let list = typeof alts === 'function' ? alts() : alts;
+  list = (Array.isArray(list) ? list : []).filter((p) => typeof p === 'string' && p && p !== path).slice(0, SRV_ALT_MAX);
+  if (!list.length) return { r, path, tried: [path], alt: false };
+  const res = await srvStatMany(s, list);
+  const by = new Map(res.filter((x) => x && typeof x.path === 'string').map((x) => [x.path, x]));
+  for (const p of list) {
+    const x = by.get(p);
+    if (x && x.exists) return { r: x, path: p, tried: [path, ...list], alt: true };
+  }
+  return { r, path, tried: [path, ...list], alt: false };
+}
+
 /** 取回 /preview 地址的内容（检查是否成功；失败抛 SrvError，带后端的中文原因） */
 async function get(url) {
   let res;
@@ -88,10 +111,10 @@ export function _setDownloader(fn) { downloader = fn || anchorDownload; }
 
 /** 「下载」：先重新查一次（文件可能变了 / 链路可能断了），再用 <a download> 交给浏览器 / 原生窗口的下载处理
  *  （后端 Content-Disposition: attachment；原生窗口保存到「下载」文件夹、重名加 (1)） */
-export async function srvDownload(s, path) {
+export async function srvDownload(s, path, alts = null) {
   let r;
   try {
-    r = await srvStat(s, path, { force: true });
+    ({ r, path } = await srvResolve(s, path, alts));   // 相对路径 chip 的标签还没查过时：同样去候选位置找
   } catch (e) {
     toast('下载失败：' + ((e && e.message) || e), 'error');
     return false;
@@ -111,8 +134,16 @@ export function loadingBox(text, path) {
     h('div', null, text || '正在从服务器读取…'), path ? h('div', { class: 'muted mono small-text' }, path) : null);
 }
 
-/** 失败：原因 + 「重试」（+ 可选的其它按钮） */
-export function errorBox(msg, path, onRetry, extra = []) {
+/** 「试过这些位置」（相对路径在候选位置都没找到时；折叠，路径太多只列前面的） */
+export function triedBox(paths) {
+  const list = (paths || []).slice(0, SRV_ALT_MAX + 1);
+  if (list.length < 2) return null;
+  return h('details', { class: 'pv-tried muted small-text' }, h('summary', null, '试过 ' + paths.length + ' 个位置'),
+    h('ol', { class: 'mono' }, list.map((p) => h('li', null, p))));
+}
+
+/** 失败：原因 + 「重试」（+ 可选的其它按钮；more = 路径下面的补充说明，例如 triedBox） */
+export function errorBox(msg, path, onRetry, extra = [], more = null) {
   const btns = [];
   if (onRetry) {
     const b = h('button', { class: 'btn small pv-srv-btn pv-retry', type: 'button' }, icon('refresh'), '重试');
@@ -120,7 +151,7 @@ export function errorBox(msg, path, onRetry, extra = []) {
     btns.push(b);
   }
   return h('div', { class: 'pv-empty pv-srv-err' }, icon('server'), h('div', { class: 'pv-err-msg' }, msg),
-    path ? h('div', { class: 'muted mono small-text' }, path) : null,
+    path ? h('div', { class: 'muted mono small-text' }, path) : null, more,
     btns.length || extra.length ? h('div', { class: 'pv-err-acts' }, ...btns, ...extra) : null);
 }
 
@@ -151,16 +182,24 @@ export function noPreviewBox(s, info, msg) {
  */
 export async function srvLoad(panel, s, tab, box) {
   box.replaceChildren(loadingBox('正在从服务器读取文件信息…', tab.path));
-  let r;
+  let r, hit;
   try {
-    r = await srvStat(s, tab.path, { force: true });
+    hit = await srvResolve(s, tab.path, tab.alts);   // 主路径不存在 → 一次查全部候选位置（只有相对路径 chip 带 alts）
+    r = hit.r;
   } catch (e) {
     box.replaceChildren(errorBox('无法读取服务器文件：' + ((e && e.message) || e), tab.path, () => panel.reload(tab, true)));
     return;
   }
   if (!r || !r.exists) {
-    box.replaceChildren(errorBox((r && r.reason) || '文件不存在', tab.path, () => panel.reload(tab, true), [copyButton(tab.path)]));
+    box.replaceChildren(errorBox((r && r.reason) || '文件不存在', tab.path, () => panel.reload(tab, true), [copyButton(tab.path)], triedBox(hit.tried)));
     return;
+  }
+  if (hit.alt) {
+    // 在候选位置找到：标签与路径栏换成真实路径（tab.key 不变，再点同一个 chip 仍回到这个标签），chip 也记下
+    tab.altFrom = tab.altFrom || tab.path;
+    tab.path = r.real || hit.path;
+    if (typeof tab.onResolve === 'function') { try { tab.onResolve(tab.path); } catch (_) { /* 忽略 */ } }
+    if (panel.current().tab === tab && panel.renderAll) panel.renderAll();
   }
   if (r.type === 'dir') {
     box.replaceChildren(h('div', { class: 'pv-empty' }, icon('folder'), h('div', null, '这是服务器上的目录（不列目录）'),

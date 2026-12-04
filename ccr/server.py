@@ -31,7 +31,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ccr import api_keys as ccr_api_keys
 from ccr import blobs as ccr_blobs
 from ccr import complete as ccr_complete
+from ccr import codexsetup as ccr_codexsetup
 from ccr import config as ccr_config
+from ccr import gpumon as ccr_gpumon
 from ccr import macdialog as ccr_macdialog
 from ccr import preview as ccr_preview
 from ccr import srvfiles as ccr_srvfiles
@@ -56,6 +58,7 @@ UNAUTH_MSG = ("会话已失效，请在终端运行 python3 app.py（或打开 C
 SSE_PING_INTERVAL = 15.0
 SID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}\Z")
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+CODEX_KEY_RE = re.compile(r"^[0-9a-f]{12}\Z")
 # 与 ccr.session.KEYS_WHITELIST / node_agent.KEYS 一致（终端面板/对话框按钮可发的键）
 KEYS_WHITELIST = ("Enter", "Escape", "Up", "Down", "Left", "Right", "Tab", "BTab", "BSpace", "Space", "C-c",
                   "C-u", "C-b", "C-x", "C-s", "1", "2", "3", "4", "5", "6", "7", "8", "9", "s", "y", "n")
@@ -172,8 +175,10 @@ class CCRServer:
     def __init__(self, manager, config_store, history: Optional[HistoryService] = None, *,
                  static_dir: Optional[pathlib.Path] = None, port: int = 8765, port_tries: int = 20,
                  dev: bool = False, fixtures_dir: Optional[pathlib.Path] = FIXTURES_DIR, api_keys=None,
-                 updater=None, keepawake=None, archiver=None):
+                 updater=None, keepawake=None, archiver=None, gpumon=None):
         self.manager = manager
+        # GPU 监控（ccr/gpumon.py，SPEC §16）：app.py 传入；None 时 /api/gpu* 照常响应、enabled=false
+        self.gpumon = gpumon
         # 自动归档（ccr/autoarchive.py，SPEC §15.4）：app.py 传入；None 时 bootstrap 没有 auto_archive、历史不标「已归档」
         self.archiver = archiver
         # 防休眠（ccr/keepawake.py，SPEC §12.2）：app.py 传入；None 时 GET /api/keepawake 报告不可用
@@ -201,6 +206,8 @@ class CCRServer:
         self.srvfiles = ccr_srvfiles.ServerFiles(manager, self.preview)   # 服务器会话的文件预览 / 下载（经 agent 只读）
         # 输入框 / 命令与 @ 文件补全（ccr/complete.py，只读）
         self.complete = ccr_complete.CompleteService(config_store.get)
+        # 设置里「Codex 协作」一节（ccr/codexsetup.py，只读：readlink codexctl、codex --version；SPEC §17.8）
+        self.codexsetup = ccr_codexsetup.CodexSetupService(config_store.get)
         self.static_dir = pathlib.Path(static_dir or STATIC_DIR).resolve()
         # /fixtures/* 仅在 --dev 时启用（默认 404）
         self.dev = bool(dev)
@@ -626,6 +633,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if segs and segs[0] == "update" and app.updater is not None:
             return self._update_route(method, segs[1:])
 
+        # Codex 任务（SPEC §17.4）：/api/sessions/<sid>/codex…（/api/session/<sid>/codex… 是同一组接口的别名）
+        if len(segs) >= 3 and segs[0] in ("sessions", "session") and segs[2] == "codex":
+            return self._codex_route(method, self._sid(segs[1]), segs[3:], q)
+
         if segs and segs[0] == "api_keys":
             return self._api_keys_route(method, segs[1:], q("force", "0") in ("1", "true", "yes"),
                                         q("refresh", "0") in ("1", "true", "yes"))
@@ -689,8 +700,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if segs == ["keepawake"]:   # 防休眠状态（只读；开关是 config 的 keep_awake）
                 ka = app.keepawake
                 return self._send_json(200, ka.status() if ka is not None else {"available": False, "active": False})
+            if segs == ["codex", "setup"]:   # 设置「Codex 协作」：codexd 版本 / Codex CLI 版本（只读，用户打开这一节时查一次）
+                try:
+                    return self._send_json(200, app.codexsetup.get(q("where", "local")))
+                except ccr_codexsetup.SetupError as e:
+                    raise ApiError(e.status, e.message) from None
             if segs == ["jobs"]:
                 return self._send_json(200, app.history.list_jobs())
+            if segs and segs[0] == "gpu":   # GPU 监控（§16）：summary 不算"有人在看"，/api/gpu 每次都算
+                return self._gpu_get(segs[1:], q)
             if segs == ["dirs"]:
                 hidden = q("hidden", "0") in ("1", "true", "yes")
                 return self._send_json(200, app.history.list_dirs(q("path"), hidden, **self._target_kw(q("target"))))
@@ -721,6 +739,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._send_json(200, self._notify_test(self._read_json()))
             if segs == ["local", "choose_folder"]:
                 return self._send_json(200, self._choose_folder(self._read_json()))
+            if segs and segs[0] == "gpu":
+                return self._gpu_post(segs[1:])
             if segs == ["config"]:
                 body = self._read_json()
                 why = ra.forbidden_config(body) if ra is not None and hasattr(ra, "forbidden_config") else None
@@ -737,6 +757,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 app.notify_config_changed()
                 if app.keepawake is not None and "keep_awake" in body:
                     app.keepawake.poke()   # 关掉防休眠 = 立即放开
+                if app.gpumon is not None and any(k in body for k in ("host", "gpu_idle_alert_min", "gpu_gpm")):
+                    app.gpumon.poke()   # GPU 监控：开关 / 阈值 / GPM / 主机变了立即生效（§16）
                 return self._send_json(200, ccr_config.public_config(cfg))
             if len(segs) in (3, 4) and segs[0] == "sessions":
                 sid = self._sid(segs[1])
@@ -795,6 +817,43 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             raise ApiError(404, "接口不存在")
 
         raise ApiError(405, "不支持的方法")
+
+    # -- GPU 监控（ccr/gpumon.py，SPEC §16）---------------------------------------
+    def _gpu_get(self, rest: list, q):
+        gm = self.app.gpumon
+        if rest == ["summary"]:
+            return self._send_json(200, gm.summary() if gm is not None else ccr_gpumon.disabled_summary())
+        if rest == []:
+            window, since = q("window"), q("since")
+            try:
+                window = int(window) if window not in (None, "") else None
+                since = float(since) if since not in (None, "") else None
+            except (TypeError, ValueError):
+                raise ApiError(400, "window / since 必须是数字") from None
+            if since is not None and since != since:
+                raise ApiError(400, "since 不合法")
+            if gm is None:
+                res = dict(ccr_gpumon.disabled_summary(), interval=ccr_gpumon.INTERVAL, gpm=False, now=time.time(),
+                           jobs=[])
+                return self._send_json(200, res)
+            return self._send_json(200, gm.snapshot(window, since))
+        raise ApiError(404, "接口不存在")
+
+    def _gpu_post(self, rest: list):
+        gm = self.app.gpumon
+        body = self._read_json(16 * 1024)
+        if rest == ["mute"]:
+            if gm is None:
+                raise ApiError(404, "GPU 监控不可用")
+            try:
+                return self._send_json(200, gm.mute(body.get("jobid"), body.get("muted")))
+            except ValueError as e:
+                raise ApiError(400, str(e) or "参数不合法") from None
+        if rest == ["rescan"]:
+            if gm is None:
+                raise ApiError(404, "GPU 监控不可用")
+            return self._send_json(200, gm.rescan())
+        raise ApiError(404, "接口不存在")
 
     @staticmethod
     def _target_kw(target: Optional[str]) -> dict:
@@ -944,6 +1003,40 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self.app.complete.get(meta, kind)
         except ccr_complete.CompleteError as e:
             raise ApiError(e.status, e.message) from None
+
+    def _codex_route(self, method: str, sid: str, rest: list, q):
+        """GET  …/codex → {"tasks":[摘要…]}；GET …/codex/<key>?start=n → {summary, entries, start, gen, more, total, base}；
+        POST …/codex/<key>/ctl {"action","text","qid" | "aid","decision"} → {ok, message, warning}（用户操作，§17.0 / §17.8）；
+        POST …/codex/<key>/hide {"hidden": true|false} → {ok, hidden}（从托盘列表移除 / 撤销，只是本程序的显示）。"""
+        mgr = self.app.manager
+        if not callable(getattr(mgr, "list_codex", None)):
+            raise ApiError(404, "接口不存在")
+        if method == "GET" and not rest:
+            return self._send_json(200, self._call(lambda sd, _b: mgr.list_codex(sd), sid, {}))
+        if not rest or not CODEX_KEY_RE.match(rest[0]):
+            raise ApiError(404, "没有这个 Codex 任务")
+        key = rest[0]
+        if method == "GET" and len(rest) == 1:
+            try:
+                start = int(q("start", "0") or 0)
+            except (TypeError, ValueError):
+                raise ApiError(400, "start 必须是整数") from None
+            if start < 0:
+                raise ApiError(400, "start 不能是负数")
+            res = self._call(lambda sd, _b: mgr.get_codex(sd, key, start), sid, {})
+            if res is None:
+                raise ApiError(404, "没有这个 Codex 任务")
+            return self._send_json(200, res)
+        if method == "POST" and rest[1:] == ["ctl"]:
+            body = self._read_json(256 * 1024)
+            return self._send_json(200, self._call(lambda sd, b: mgr.codex_ctl(sd, key, b), sid, body))
+        if method == "POST" and rest[1:] == ["hide"] and callable(getattr(mgr, "codex_hide", None)):
+            # 托盘行的 ×「从列表移除」/ 撤销：只改本程序的显示状态（§17.4），不碰 codexd
+            body = self._read_json(4 * 1024)
+            return self._send_json(200, self._call(lambda sd, b: mgr.codex_hide(sd, key, b), sid, body))
+        if method in ("GET", "POST"):
+            raise ApiError(404, "接口不存在")
+        raise ApiError(405, "不支持的方法")
 
     def _subagents(self, sid: str, agent_id: Optional[str]) -> dict:
         """GET /api/sessions/<sid>/subagents（摘要列表）与 /subagents/<agent_id>（该子代理全部已缓存条目）。"""

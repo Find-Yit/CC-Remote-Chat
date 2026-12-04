@@ -48,7 +48,9 @@ SOFTWARE.
 Parts of `static/changes.js` follow **Orca**
 (https://github.com/stablyai/orca): merging several edits per turn and per file while keeping their order
 (`src/shared/native-chat/tools/native-chat-turn-diffs.ts`) and treating a Write as a new file only when its result
-starts with "File created successfully" (`native-chat-edit-normalize.ts`). Orca is licensed under the MIT License:
+starts with "File created successfully" (`native-chat-edit-normalize.ts`). The list of parent-agent session environment
+variables that the bundled codexd driver removes before starting Codex (`PARENT_AGENT_ENV_KEYS` in
+`plugins/codex-commander/codexd/common.py`) follows Orca's `parent-agent-session-env.ts`. Orca is licensed under the MIT License:
 
 ```
 MIT License

@@ -1,0 +1,3 @@
+900101|RUNNING|1|node01|57:32|3-23:02:28|cpu=40,mem=880G,node=1,billing=40,gres/gpu=4,gres/gpu:h200=4|train
+900102|RUNNING|1|node02|13:21:32|2-10:38:28|cpu=40,mem=880G,node=1,billing=40,gres/gpu=4,gres/gpu:h200=4|eval
+900103|RUNNING|1|node03|2-02:26:49|21:33:11|cpu=16,mem=220G,node=1,billing=16,gres/gpu=1,gres/gpu:h200=1|bash

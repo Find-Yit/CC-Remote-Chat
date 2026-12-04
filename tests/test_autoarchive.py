@@ -303,7 +303,9 @@ class TestArchive(ArchBase):
         self.assertGreater(s.touched_at, time.time() - 60)
         self.assertEqual(ar.run_once(now=time.time() + 10 * DAY), [])
         # 假 claude 会回复「还在用」：等它回完（机器忙时回复慢，忙着的会话本来就不归档）
-        self.assertTrue(wait_until(lambda: m.get_meta(sid)["state"] == "idle" and not m.get_meta(sid).get("busy"), timeout=15))
+        # 还要等输入框清空：消息粘贴后、提交前会话也是 idle（输入框里还留着「还在用」时归档被 input 挡住，偶发失败）
+        self.assertTrue(wait_until(lambda: m.get_meta(sid)["state"] == "idle" and not m.get_meta(sid).get("busy")
+                                   and not ((s.screen_state or {}).get("input") or {}).get("text"), timeout=15))
         self.assertEqual(len(ar.run_once(now=time.time() + 31 * DAY)), 1)
 
     def test_transcript_time_not_refreshed_by_reattach(self):

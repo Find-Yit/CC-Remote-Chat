@@ -30,6 +30,7 @@ export const FIND_IGNORE = '.msg-meta, .md-code-head, .md-copy, .tbl-acts, .user
 const BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'UL', 'OL', 'PRE', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TABLE', 'THEAD', 'TBODY',
   'TR', 'TD', 'TH', 'DETAILS', 'SUMMARY', 'SECTION', 'HR', 'DL', 'DT', 'DD']);
 const USER_SCOPE = '.user-quote, .user-text';
+const USER_OWN_SCOPE = '.user-quote, .user-text:not(.paste-text)';
 
 // ---------------------------------------------------------------- 纯函数
 
@@ -82,7 +83,7 @@ export function toolBodyBlocks(t) {
 
 /**
  * 条目的可搜内容：[{scope, blocks:[文字], fold}]。scope = 条目元素里对应的 DOM 区域（CSS 选择器，':scope' = 条目本身）；
- * fold = 折叠类型（'tool' | 'thinking' | 'subnote' | 'details'；null = 一直显示）。
+ * fold = 折叠类型（'tool' | 'thinking' | 'subnote' | 'details' | 'paste'；null = 一直显示）。
  * env.md(text) / env.user(text) → 文字块（浏览器里 = 用同一套渲染器在页面外渲染后收集的文字）。不可搜的条目 → null
  */
 export function itemParts(item, env) {
@@ -90,7 +91,16 @@ export function itemParts(item, env) {
   const md = (env && env.md) || ((t) => [String(t ?? '')]);
   const user = (env && env.user) || ((t) => [String(t ?? '')]);
   switch (item.kind) {
-    case 'user': return item.text ? [{ scope: USER_SCOPE, blocks: user(item.text), fold: null }] : null;
+    case 'user': {
+      if (!item.text) return null;
+      if (!Array.isArray(item.segs)) return [{ scope: USER_SCOPE, blocks: user(item.text), fold: null }];
+      // 带「粘贴的内容」块（默认折叠）：气泡里的文字一部分，粘贴原文一部分（命中时展开）
+      const own = item.segs.filter((x) => x.type !== 'paste' && x.text).flatMap((x) => user(x.text));
+      const parts = own.length ? [{ scope: USER_OWN_SCOPE, blocks: own, fold: null }] : [];
+      const pastes = item.segs.filter((x) => x.type === 'paste').map((x) => String(x.text ?? ''));
+      if (pastes.length) parts.push({ scope: '.paste-text', blocks: pastes, fold: 'paste' });
+      return parts.length ? parts : null;
+    }
     case 'text': return item.text ? [{ scope: ':scope', blocks: md(item.text), fold: null }] : null;
     case 'thinking': return item.text && !item.redacted ? [{ scope: '.think-body', blocks: [item.text], fold: 'thinking' }] : null;
     case 'tool': {
@@ -111,7 +121,7 @@ export function itemParts(item, env) {
     }
     case 'notice': case 'divider': return item.text ? [{ scope: ':scope > span', blocks: [item.text], fold: null }] : null;
     case 'subnote': {
-      const parts = [{ scope: '.sa-note-text', blocks: [item.desc || ''], fold: null }];
+      const parts = [{ scope: '.sa-note-text', blocks: [item.lineText || item.desc || ''], fold: null }];   // 后台命令行：整行文字
       const r = item.note && item.note.result;
       if (r) parts.push({ scope: '.sa-note-result', blocks: md(String(r)), fold: 'subnote' });
       return parts;
@@ -494,7 +504,8 @@ export class SessionFind {
     const notes = [];
     const parts = this.partsOf(m.item) || [];
     const part = parts[m.part];
-    const FOLD_TEXT = { tool: '在折叠的工具卡里', thinking: '在 Claude 的思考里', subnote: '在子代理的结果里', details: '在系统消息的详情里' };
+    const FOLD_TEXT = { tool: '在折叠的工具卡里', thinking: '在 Claude 的思考里', subnote: '在子代理的结果里', details: '在系统消息的详情里',
+      paste: '在折叠的「粘贴的内容」里' };
     if (part && part.fold && this.folded(m.item, part.fold)) {
       if (land) { this.unfold(m.item, part.fold); notes.push(FOLD_TEXT[part.fold] + '，已展开'); }
       else { this.pending = true; notes.push(FOLD_TEXT[part.fold] + '（按 Enter 展开）'); }
@@ -532,11 +543,13 @@ export class SessionFind {
 
   folded(item, fold) {
     if (fold === 'details') { const d = item.el && item.el.querySelector('details'); return !!d && !d.open; }
+    if (fold === 'paste') return !!item.el && [...item.el.querySelectorAll('details.paste-block')].some((d) => !d.open);
     return !item.expanded;
   }
 
   unfold(item, fold) {
     if (fold === 'details') { const d = item.el && item.el.querySelector('details'); if (d) d.open = true; return; }
+    if (fold === 'paste') { for (const d of item.el ? item.el.querySelectorAll('details.paste-block') : []) d.open = true; return; }
     item.expanded = true;
     if (this.s && this.s.dirty) this.s.dirty.add(item);
     if (this.flush) this.flush(this.s);

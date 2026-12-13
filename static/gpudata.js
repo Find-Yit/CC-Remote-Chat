@@ -211,6 +211,7 @@ export function buttonTitle(sum) {
   if (m > 0 && n > 0) t += '；' + n + ' 张卡空闲超过 ' + m + ' 分钟';
   else if (m > 0) t += '；卡空闲超过 ' + m + ' 分钟会提醒';
   else t += '（空闲提醒已关闭）';
+  if (isNum(s.queue_running)) t += '\n队列：运行 ' + s.queue_running + ' · 等待 ' + (s.queue_waiting || 0);
   if (s.state === 'error' && s.error) t += '\n出错：' + s.error;
   return t;
 }
@@ -396,4 +397,57 @@ export function agoText(t, now) {
   const m = Math.floor(s / 60);
   const r = s % 60;
   return m + ' 分' + (r ? ' ' + r + ' 秒' : '钟') + '前';
+}
+
+// §16.10 队列。优先使用调度器排位，已结束的按结束时间倒序。
+export function queueGroups(tasks = []) {
+  const active = [], ended = [];
+  const rank = { running: 0, waiting: 1, held: 2 };
+  for (const t of tasks) (Number.isInteger(rank[t.state]) ? active : ended).push(t);
+  active.sort((a, b) => rank[a.state] - rank[b.state] ||
+    (a.position || Infinity) - (b.position || Infinity) || b.priority - a.priority || a.seq - b.seq);
+  ended.sort((a, b) => b.ended_at - a.ended_at);
+  return { active, ended };
+}
+
+export function queueTime(t) {
+  const ran = t.started_at != null;
+  const seconds = Math.max(0, Math.floor((ran ? t.ran : t.waited) || 0));
+  const pad = n => String(n).padStart(2, '0');
+  return (ran ? '已运行 ' : '已等 ') + Math.floor(seconds / 3600) + ':' +
+    pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60) +
+    (t.rc != null ? ' · 退出码 ' + t.rc : '');
+}
+
+export function queueChip(queue, gpu, multiNode = false) {
+  if (!queue) return null;
+  const card = queue.gpus.find(c => (gpu.uuid && c.uuid === gpu.uuid) ||
+    (!multiNode && c.index === gpu.index));
+  if (!card) return null;
+  const reserved = (queue.config.reserved || []).includes(card.index) || card.state === 'reserved';
+  let label = { busy: '外部占用', reserved: '保留', free: '空闲' }[card.state];
+  if (card.state === 'task') {
+    const owner = queue.tasks.find(t => t.seq === card.task);
+    label = '#' + card.task + (owner ? ' ' + owner.name : '') + (reserved ? ' · 已保留' : '');
+  } else if (card.state === 'free' && card.usable_in_s > 0) {
+    label += ' · ' + card.usable_in_s + ' 秒后可用';
+  }
+  return { index: card.index, label, reserved };
+}
+
+// 作业从没开过队列（没有 state.json，或只有 gpuq start 写的占位）：只显示一行灰字 +「开启队列」，不当成出错。
+export function queueNotOpened(q) {
+  return !!q && !q.alive && !q.updated_at && !(q.tasks || []).length;
+}
+
+export function queueStatus(q) {
+  const cfg = q.config || {};
+  const cards = (cfg.reserved || []).join(',') || '无';
+  return {
+    text: !q.alive ? '未运行' : q.daemon.stopping ? '正在停止' : '正常',
+    tip: '空闲 ' + (cfg.free_grace_s ?? 60) + ' 秒后可用，等待 ' + (cfg.reserve_after_min ?? 30)
+      + ' 分钟后保留空卡，保留的卡：' + cards,
+    counts: '运行 ' + (q.queue_running ?? q.tasks.filter(t => t.state === 'running').length)
+      + ' · 等待 ' + (q.queue_waiting ?? q.tasks.filter(t => t.state === 'waiting').length),
+  };
 }

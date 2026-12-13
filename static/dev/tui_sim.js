@@ -3,7 +3,7 @@
 
 const RULE_RE = /^─{20,}\s*$/;
 const TOP_RE = /^▔{20,}\s*$/;
-const HINTS_RE = /(Esc to cancel|Enter to confirm|Enter to select|to adjust)/;
+const HINTS_RE = /(Esc to cancel|esc to cancel|Enter to confirm|Enter to select|to adjust)/;   // CLI 2.1.346 的提问框是小写
 const ECHO_RE = /^❯ (.*)$/;
 const SPINNER_RE = /^([✻✽✶✢*·✳✺⏺]) (\S.*….*)$/;
 const DONE_RE = /^[✻✽✶✢*·✳✺] \S+ for \d/;
@@ -41,6 +41,8 @@ function findDialogStart(lines) {
   }
   return null;
 }
+
+const ASK_HEAD_RE = /^Ask(?:\s+·\s+(\S.*)|\s{2,}(\S.*?)\s{2,}Submit(?:\s+✔)?)$/;
 
 function indentOf(l) { return l.length - l.replace(/^\s+/, '').length; }
 
@@ -129,6 +131,36 @@ function parseDialog(region) {
     } else d.level = null;
     const u = text.match(/Ultracode\s+(on|off)/);
     d.ultracode = u ? u[1] : null;
+  } else if (ASK_HEAD_RE.test((body.find((l) => l.trim()) || '').trim()) && body.some((l) => /^\s*(❯\s*)?\d+\.\s/.test(l))) {
+    // CLI 2.1.346 的提问框（与 ccr/tui_parse._parse_ask 一致）
+    const hi = body.findIndex((l) => l.trim());
+    const m = body[hi].trim().match(ASK_HEAD_RE);
+    d.kind = 'question';
+    d.style = 'ask';
+    d.tabs = m[1] != null ? [] : m[2].trim().split(/\s{2,}/).map((t) => ({ label: t.replace(/\s*✔$/, '').trim(), done: /✔$/.test(t) }));
+    d.header = m[1] != null ? m[1].trim() : '';
+    d.title = d.header || d.tabs.map((t) => t.label).join(' / ');
+    const rest = body.slice(hi + 1);
+    let fo = rest.findIndex((l) => /^\s*(❯\s*)?\d+\.\s/.test(l));
+    if (fo < 0) fo = rest.length;
+    const pre = rest.slice(0, fo).filter((l) => l.trim()).map((l) => l.trim().split(/\s+/).join(' '));
+    let action = null;
+    const olines = rest.slice(fo).map((l) => {
+      const am = l.match(/^\s*(❯)?\s*(Next|Submit)\s*$/);
+      if (!am) return l;
+      action = { label: am[2], selected: !!am[1] };
+      return '';
+    });
+    d.multi = false;
+    d.options = numbered(olines, 'desc').map((o) => {
+      const cm = o.label.match(/^\[([ ✔✓xX×])\]\s*(.*)$/);
+      const x = cm ? { ...o, label: cm[2].trim(), checked: cm[1] !== ' ' } : { ...o };
+      if (cm) d.multi = true;
+      x.free_text = /^Type something/.test(x.label);
+      return x;
+    });
+    if (action) d.options.push({ index: d.options.length, n: null, label: action.label, desc: '', selected: action.selected, action: action.label.toLowerCase(), free_text: false });
+    if (d.options.map((o) => o.label).join('|') === 'Submit answers|Cancel') { d.review = pre; d.question = ''; } else d.question = pre.join(' ');
   } else if (/Do you want to /.test(text)) {
     d.kind = 'permission';
     d.tool = d.title;

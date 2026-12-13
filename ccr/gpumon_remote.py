@@ -37,7 +37,7 @@ __all__ = ["REMOTE_SCRIPT", "BOOT", "STEP_NAME", "SUPERVISOR_MARK", "SAMPLER_MAR
            "parse_squeue_jobs", "gres_gpu_count", "gpu_jobs", "SQUEUE_FIELDS"]
 
 REMOTE_SCRIPT = r'''
-import json, os, pwd, re, signal, socket, subprocess, sys, threading, time
+import json, os, pathlib, pwd, re, signal, socket, subprocess, sys, threading, time
 from collections import deque
 
 PROTO = 1
@@ -454,12 +454,61 @@ class _Step:
         self.stopping = False
 
 
+# §16.10 只转发面板需要的字段，不转发环境、完整 argv 或将来新增的私有字段。
+def queue_fields(obj, fields):
+    out = {}
+    for key in fields.split():
+        val = obj.get(key)
+        if isinstance(val, str):
+            out[key] = val[:512]
+        elif isinstance(val, list):
+            out[key] = [i for i in val[:64] if type(i) is int]
+        elif val is None or isinstance(val, (int, float)):
+            out[key] = val
+    return out
+
+
+def queue_poll(home, jid, cache, out):
+    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", jid):
+        return
+    path = home / "jobs" / jid / "state.json"
+    try:
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if cache.get(jid) == stamp:
+            return
+        with path.open("rb") as f:
+            data = json.load(f)
+        state = queue_fields(data, "v job version updated_at")
+        state["daemon"] = queue_fields(data.get("daemon") or {}, "host pid started_at heartbeat stopping error")
+        state["config"] = queue_fields(data.get("config") or {},
+            "free_grace_s reserve_after_min busy_mem_mib threads_per_gpu reserved")
+        state["gpus"] = [queue_fields(g, "index uuid mem_used_mib mem_total_mib util state task foreign_pids free_since usable usable_in_s")
+                         for g in data.get("gpus", [])[:64]]
+        tasks = data.get("tasks", [])
+        state["queue_running"] = sum(t.get("state") == "running" for t in tasks)
+        state["queue_waiting"] = sum(t.get("state") == "waiting" for t in tasks)
+        tasks = sorted(tasks, key=lambda t: ({"running": 0, "waiting": 1, "held": 2}.get(t.get("state"), 3),
+                                              t.get("position") or 0))
+        state["tasks"] = [queue_fields(t, "seq uid name note session_id by priority gpus assigned state position reason reserving submitted_at started_at ended_at rc cmd cwd")
+                          for t in tasks[:60]]
+    except FileNotFoundError:
+        if jid in cache and cache[jid] is None:
+            return
+        stamp = state = None
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return
+    cache[jid] = stamp
+    out.emit({"g": "q", "j": jid, "state": state})
+
+
 def supervisor_main(args, blob):
     gpm = "1" if args and args[0] == "1" else "0"
     interval = str(int(args[1])) if len(args) > 1 else "2"
     life = str(int(float(args[2]))) if len(args) > 2 else str(MAX_LIFE)
     stop = threading.Event()
     rescan = threading.Event()
+    reread = threading.Event()
     st = {"hb": time.time(), "why": None}
 
     def quit_(why):
@@ -486,6 +535,8 @@ def supervisor_main(args, blob):
                     continue
                 if isinstance(msg, dict) and msg.get("op") == "rescan":
                     rescan.set()
+                if isinstance(msg, dict) and msg.get("op") == "queue":
+                    reread.set()
         except (OSError, ValueError):
             pass
         quit_("stdin EOF")
@@ -571,7 +622,15 @@ def supervisor_main(args, blob):
             return None
         return gpu_jobs(parse_squeue_jobs(sout))
 
-    out.emit({"g": "hello", "v": PROTO, "pid": os.getpid(), "py": sys.version.split()[0]})
+    home = pathlib.Path.home() / ".gpuq"
+    cache = {}
+    next_queue = 0
+    try:
+        with (home / "VERSION").open("r") as f:
+            version = f.read(64).strip() or None
+    except (OSError, ValueError):
+        version = None
+    out.emit({"g": "hello", "gpuq": version, "v": PROTO, "pid": os.getpid(), "py": sys.version.split()[0]})
     next_scan = 0.0
     next_hb = 0.0
     try:
@@ -589,6 +648,7 @@ def supervisor_main(args, blob):
                     cur = {j["jobid"]: j for j in jobs}
                     for jid in list(steps):
                         if jid not in cur:
+                            cache.pop(jid, None)
                             stop_step_async(steps.pop(jid))
                     for jid, j in cur.items():
                         if jid in steps:
@@ -596,6 +656,11 @@ def supervisor_main(args, blob):
                         else:
                             steps[jid] = _Step(j)
             now = time.time()
+            if now >= next_queue or reread.is_set():
+                reread.clear()
+                next_queue = now + 2
+                for jid in steps:
+                    queue_poll(home, jid, cache, out)
             for jid, step in steps.items():
                 p = step.proc
                 if p is not None and p.poll() is not None:

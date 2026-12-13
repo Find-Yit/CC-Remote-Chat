@@ -210,6 +210,35 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(zlib.decompress(base64.b64decode(R.script_blob())).decode("utf-8"), R.REMOTE_SCRIPT)
         self.assertRegex(R.script_blob(), r"^[A-Za-z0-9+/=]+$")
 
+    def test_queue_files(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / ".gpuq"
+            state = home / "jobs/900001/state.json"
+            state.parent.mkdir(parents=True)
+            out, cache = Mock(), {}
+            poll = lambda: R._NS["queue_poll"](home, "900001", cache, out)
+            poll()
+            poll()
+            self.assertEqual(out.emit.call_count, 1)
+            state.write_text(json.dumps(dict(tasks=[dict(name="x"*800, state="waiting", env="secret")]*65)))
+            poll()
+            poll()
+            msg = out.emit.call_args.args[0]
+            self.assertEqual(msg["g"], "q")
+            self.assertEqual(len(msg["state"]["tasks"]), 60)
+            self.assertEqual(msg["state"]["queue_waiting"], 65)
+            self.assertNotIn("secret", str(msg))
+            state.write_text("{")
+            poll()
+            self.assertEqual(out.emit.call_count, 2)
+            state.write_text('{"tasks":[]}')
+            poll()
+            state.unlink()
+            poll()
+            self.assertEqual(out.emit.call_count, 4)
+            self.assertIsNone(out.emit.call_args.args[0]["state"])
+
     def test_remote_script_is_readonly(self):
         # 远端不写文件：脚本里不出现 open(…, "w")、os.remove 之类
         self.assertNotRegex(R.REMOTE_SCRIPT, r"(?<![\w.])open\(")
@@ -279,7 +308,10 @@ class EndToEndTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_supervisor_sampler_and_cleanup(self):
-        env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ.get("PATH", ""))
+        home = pathlib.Path(self.tmp.name) / ".gpuq"
+        home.mkdir()
+        (home / "VERSION").write_text("1.0")
+        env = dict(os.environ, HOME=self.tmp.name, PATH=str(self.bin) + os.pathsep + os.environ.get("PATH", ""))
         argv = [sys.executable, "-I", "-u", "-c", R.BOOT, R.script_blob(), R.SUPERVISOR_MARK, "1", "2"]
         p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         msgs = []
@@ -302,6 +334,8 @@ class EndToEndTests(unittest.TestCase):
             time.sleep(0.1)
         kinds = [m.get("g") for m in msgs]
         self.assertEqual(kinds[0], "hello")
+        self.assertEqual(msgs[0]["gpuq"], "1.0")
+        self.assertIn(dict(g="q", j="900101", state=None), msgs)
         jobs = [m for m in msgs if m.get("g") == "jobs"][0]["jobs"]
         self.assertEqual([j["jobid"] for j in jobs], ["900101"])     # 没有 GPU 的作业不开 step
         s = [m for m in msgs if m.get("g") == "s"][0]

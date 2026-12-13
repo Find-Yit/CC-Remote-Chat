@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import errno
+import gzip
+import hashlib
 import hmac
 import http.server
 import json
@@ -95,6 +97,110 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
        "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
        "frame-src 'self' http://127.0.0.1:* http://localhost:*; "
        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+
+
+# 响应压缩（只在手机远程口：长距离隧道带宽小；本机口逐字不变）：文本类、≥ GZIP_MIN 字节才压
+GZIP_MIN = 1024
+GZIP_LEVEL = 6
+_GZIP_TYPES = ("text/", "application/json", "application/javascript", "application/x-javascript",
+               "application/manifest+json", "application/x-ndjson", "application/xml", "image/svg+xml")
+
+
+def _gzip_type_ok(ctype: str) -> bool:
+    """Content-Type 是不是值得压缩的文本类（图片 / 字体 / octet-stream 等二进制一律不压）。"""
+    t = (ctype or "").split(";", 1)[0].strip().lower()
+    return any(t.startswith(p) if p.endswith("/") else t == p for p in _GZIP_TYPES)
+
+
+def _accepts_gzip(header: Optional[str]) -> bool:
+    """解析 Accept-Encoding（逗号列表 + q 值）：显式写了 gzip 就看它的 q；否则看 `*`；q=0 / 解析不了 = 不接受。"""
+    if not header or len(header) > 1024:
+        return False
+    gz = star = None
+    for part in header.split(","):
+        name, _, params = part.partition(";")
+        name = name.strip().lower()
+        q = 1.0
+        for p in params.split(";"):
+            k, _, v = p.partition("=")
+            if k.strip().lower() == "q":
+                try:
+                    q = float(v.strip())
+                except ValueError:
+                    q = 0.0
+                if not 0.0 <= q <= 1.0:   # 含 NaN
+                    q = 0.0
+        if name in ("gzip", "x-gzip"):
+            gz = q if gz is None else max(gz, q)
+        elif name == "*":
+            star = q
+    if gz is not None:
+        return gz > 0
+    return star is not None and star > 0
+
+
+def _etag_matches(header: Optional[str], etag: str) -> bool:
+    """If-None-Match：逗号列表、`*`、弱比较（W/ 前缀忽略）。"""
+    if not header or not etag:
+        return False
+    want = etag[2:] if etag.startswith("W/") else etag
+    for part in header.split(","):
+        t = part.strip()
+        if t == "*":
+            return True
+        if t.startswith("W/"):
+            t = t[2:]
+        if t and t == want:
+            return True
+    return False
+
+
+class _StaticCache:
+    """静态文件的 ETag（两个端口都用）与 gzip 结果（只有远程口用）：按（路径、mtime_ns、大小、是否远程 index 补丁）
+    缓存，小 LRU；文件一变 key 就变，旧条目自然被挤掉。"""
+    MAX_ENTRIES = 256
+    MAX_GZ_SRC = 4 * 1024 * 1024   # 原文超过这么大的不缓存压缩结果（--dev 的 fixtures 可能很大）
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._d: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()
+
+    def _ent(self, key: tuple) -> Optional[dict]:
+        with self._lock:
+            e = self._d.get(key)
+            if e is not None:
+                self._d.move_to_end(key)
+            return e
+
+    def etag(self, key: tuple) -> Optional[str]:
+        e = self._ent(key)
+        return e["etag"] if e is not None else None
+
+    def etag_for(self, key: tuple, data: bytes) -> str:
+        e = self._ent(key)
+        if e is not None:
+            return e["etag"]
+        tag = 'W/"%s"' % hashlib.sha256(data).hexdigest()[:32]
+        with self._lock:
+            self._d.setdefault(key, {"etag": tag, "gz": None})
+            self._d.move_to_end(key)
+            while len(self._d) > self.MAX_ENTRIES:
+                self._d.popitem(last=False)
+        return tag
+
+    def gzip(self, key: tuple, data: bytes) -> Optional[bytes]:
+        """压缩结果（不比原文小 → None）；同一个 key 只压一次。"""
+        e = self._ent(key)
+        if e is not None and e["gz"] is not None:
+            return e["gz"] or None
+        z = gzip.compress(data, compresslevel=GZIP_LEVEL, mtime=0)
+        res = z if len(z) < len(data) else b""
+        if len(data) <= self.MAX_GZ_SRC:
+            with self._lock:
+                e = self._d.get(key)
+                if e is not None:
+                    e["gz"] = res
+        return res or None
 
 
 class ApiError(Exception):
@@ -212,6 +318,8 @@ class CCRServer:
         # /fixtures/* 仅在 --dev 时启用（默认 404）
         self.dev = bool(dev)
         self.fixtures_dir = pathlib.Path(fixtures_dir).resolve() if (fixtures_dir and self.dev) else None
+        # 静态文件的 ETag（If-None-Match → 304）与远程口的 gzip 结果
+        self.static_cache = _StaticCache()
         # 每次进程启动随机生成；前端据此发现"服务器已重启"（SSE instance 不一致 → reset）
         self.instance_id = secrets.token_hex(8)
         self._auth_lock = threading.Lock()
@@ -404,8 +512,46 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
 
+    def _remote_hook(self, name: str, *args) -> None:
+        """手机远程口的活动跟踪（RemoteAccess.request_begin / request_end / stream_open / stream_close）。
+        本机口（remote 为 None）、没有这个方法的模块：什么都不做；挂钩出错只记日志，绝不影响请求本身。"""
+        ra = self.remote
+        if ra is None:
+            return
+        fn = getattr(ra, name, None)
+        if not callable(fn):
+            return
+        try:
+            fn(*args)
+        except Exception:  # noqa
+            log.debug("远程口挂钩 %s 出错", name, exc_info=True)
+
+    def _maybe_gzip(self, body: bytes, ctype: str, extra, gz_key: Optional[tuple]) -> Tuple[Optional[bytes], bool]:
+        """远程口的响应压缩 → (压缩后的字节 | None, 是否该带 Vary)。本机口永远 (None, False)。"""
+        if self.remote is None or self.command == "HEAD" or len(body) < GZIP_MIN or not _gzip_type_ok(ctype):
+            return None, False
+        if any(k.lower() == "content-encoding" for k, _ in extra or []):
+            return None, False
+        if not _accepts_gzip(self.headers.get("Accept-Encoding")):
+            return None, True
+        if gz_key is not None:
+            return self.app.static_cache.gzip(gz_key, body), True
+        z = gzip.compress(body, compresslevel=GZIP_LEVEL, mtime=0)
+        return (z if len(z) < len(body) else None), True
+
     def _send_bytes(self, status: int, body: bytes, ctype: str, extra: Optional[List[Tuple[str, str]]] = None,
-                    cache: str = "no-store"):
+                    cache: str = "no-store", gz_key: Optional[tuple] = None):
+        """gz_key：静态文件的缓存 key（远程口的压缩结果按它缓存）；JSON 等每次现压。"""
+        vary = False
+        if self.remote is not None:
+            try:
+                z, vary = self._maybe_gzip(body, ctype, extra, gz_key)
+            except Exception:  # noqa  压缩出问题就发原文
+                log.debug("响应压缩失败，发原文", exc_info=True)
+                z = None
+            if z is not None:
+                body = z
+                extra = list(extra or []) + [("Content-Encoding", "gzip")]
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -413,6 +559,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._common_headers()
         for k, v in extra or []:
             self.send_header(k, v)
+        if vary:
+            self.send_header("Vary", "Accept-Encoding")
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -464,6 +612,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._send_error_json(405, "不支持跨域请求")
 
     def _dispatch(self, method: str):
+        remote = self.remote is not None
+        if remote:   # 手机远程口：正在处理的请求数 / 最后活动时间（隧道自愈用；本机口不走这里）
+            self._remote_hook("request_begin", method)
+        try:
+            self._dispatch_inner(method)
+        finally:
+            if remote:
+                self._remote_hook("request_end", method)
+
+    def _dispatch_inner(self, method: str):
         try:
             self._handle(method)
         except ApiError as e:
@@ -821,6 +979,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     # -- GPU 监控（ccr/gpumon.py，SPEC §16）---------------------------------------
     def _gpu_get(self, rest: list, q):
         gm = self.app.gpumon
+        if rest == ["queue", "log"]:
+            if gm is None:
+                raise ApiError(404, "GPU 监控不可用")
+            try:
+                body = dict(jobid=q("jobid"), task=q("task"), n=q("n") if q("n") is not None else 40)
+                return self._send_json(200, gm.queue_request(body, logs=True))
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
         if rest == ["summary"]:
             return self._send_json(200, gm.summary() if gm is not None else ccr_gpumon.disabled_summary())
         if rest == []:
@@ -836,12 +1002,33 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 res = dict(ccr_gpumon.disabled_summary(), interval=ccr_gpumon.INTERVAL, gpm=False, now=time.time(),
                            jobs=[])
                 return self._send_json(200, res)
-            return self._send_json(200, gm.snapshot(window, since))
+            result = gm.snapshot(window, since)
+            tasks = [t for job in result["jobs"] for t in (job.get("queue") or {}).get("tasks", [])
+                     if t.get("session_id")]
+            manager = self.app.manager
+            if tasks and hasattr(manager, "_sessions"):
+                with manager._lock:
+                    sessions = list(manager._sessions.values())
+                links = {}
+                for session in sessions:
+                    with session.lock:
+                        for cid in session.claude_ids:
+                            links[cid] = (session.sid, session.display_title())
+                for t in tasks:
+                    t["ccr_sid"], t["ccr_title"] = links.get(t["session_id"], (None, None))
+            return self._send_json(200, result)
         raise ApiError(404, "接口不存在")
 
     def _gpu_post(self, rest: list):
         gm = self.app.gpumon
         body = self._read_json(16 * 1024)
+        if rest == ["queue"]:
+            if gm is None:
+                raise ApiError(404, "GPU 监控不可用")
+            try:
+                return self._send_json(200, gm.queue_request(body))
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
         if rest == ["mute"]:
             if gm is None:
                 raise ApiError(404, "GPU 监控不可用")
@@ -1454,6 +1641,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             sub.close()
             raise
         eff = cur if (since is None or reason) else since
+        self._remote_hook("stream_open")   # 手机远程口：开着的 SSE 流（隧道自愈不打断在用的手机）；本机口空操作
         try:
             self.close_connection = True
             self.send_response(200)
@@ -1515,6 +1703,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout, OSError):
             pass
         finally:
+            self._remote_hook("stream_close")
             try:
                 sub.close()
             except Exception:  # noqa
@@ -1547,18 +1736,42 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         target = self._safe_static_path(rel, base)
         if target is None:
             raise ApiError(404, "未找到")
+        ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        patched = self.remote is not None and rel == "index.html"
+        # ETag = 最终字节（远程口的 index.html 是补丁之后的）的哈希，按（路径、mtime_ns、大小、是否补丁）缓存；
+        # 浏览器带 If-None-Match 来问、没变 → 304（no-cache = 每次都问，但不用重下）
+        inm = self.headers.get("If-None-Match")
         try:
             with open(target, "rb") as f:
+                st = os.fstat(f.fileno())
+                key = (str(target), st.st_mtime_ns, st.st_size, patched)
+                etag = self.app.static_cache.etag(key)
+                if etag is not None and _etag_matches(inm, etag):
+                    return self._send_not_modified(etag, ctype)
                 data = f.read()
         except OSError:
             raise ApiError(404, "未找到") from None
-        ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-        if self.remote is not None and rel == "index.html":
+        if patched:
             data = self.remote.patch_index(data)
-        extra = []
+        etag = self.app.static_cache.etag_for(key, data)
+        if _etag_matches(inm, etag):
+            return self._send_not_modified(etag, ctype)
+        extra = [("ETag", etag)]
         if ctype.startswith("text/html"):
             extra.append(("Content-Security-Policy", CSP))
-        self._send_bytes(200, data, ctype, extra, cache="no-cache")
+        self._send_bytes(200, data, ctype, extra, cache="no-cache", gz_key=key)
+
+    def _send_not_modified(self, etag: str, ctype: str):
+        """静态文件没变：304，无 body（带 ETag、Cache-Control 与安全头；远程口的文本类另带 Vary）。"""
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        self._common_headers()
+        if self.remote is not None and _gzip_type_ok(ctype):
+            self.send_header("Vary", "Accept-Encoding")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
 
     def _safe_static_path(self, rel: str, base: pathlib.Path) -> Optional[pathlib.Path]:
         rel = urllib.parse.unquote(rel)

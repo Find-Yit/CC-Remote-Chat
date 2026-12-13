@@ -54,6 +54,7 @@ const FILES = {
   dialogs: '/fixtures/tui_screens_dialogs.ndjson',
   transcript: '/fixtures/transcript_interactive_59dd443a.jsonl',
   images: '/fixtures/tui_screens_images.ndjson',   // CLI 2.1.332 输入框里的 [Image #N]（第 1e 节）
+  ask346: '/fixtures/tui_screens_ask_2_1_346.ndjson',   // CLI 2.1.346 的新版提问框（第 4b 节）
 };
 
 let errors = 0;
@@ -127,7 +128,7 @@ function ingest(name, text) {
     log(`载入 ${name}：${transcriptLines.length} 行`);
     return;
   }
-  const prefix = /dialogs/.test(name) ? 'dialogs' : /images/.test(name) ? 'images' : 'stream';
+  const prefix = /dialogs/.test(name) ? 'dialogs' : /images/.test(name) ? 'images' : /ask346/.test(name) ? 'ask346' : 'stream';
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let d; try { d = JSON.parse(line); } catch (_) { continue; }
@@ -438,6 +439,91 @@ async function autoTest() {
   check(calls.at(-1)?.op === 'choose' && calls.at(-1).body.index === 2 && calls.at(-1).body.text === '绿色', '提交 = POST choose {index:2, text:"绿色"}（选中自由输入项 + 粘贴 + 回车）');
   await sleep(200);
   check(!q('.dlg-card'), '回答后卡片消失');
+
+  log('== 4b. 新版提问框（CLI 2.1.346：Ask · 标题、Type something else、多选、多题、Submit 页）');
+  if (!screens.has('ask346:ask_single')) check(false, '没有载入 tui_screens_ask_2_1_346.ndjson');
+  else {
+    show('ask346:ask_single');
+    await raf();
+    let qc2 = q('.dlg-card.kind-question');
+    check(!!qc2 && qc2.textContent.includes('偏好') && qc2.textContent.includes('你更喜欢猫还是狗？'), '新版提问框认得出：标题 + 问题');
+    const fb = q('.dlg-card.kind-question .dlg-opt.free');
+    check(!!fb && fb.textContent.includes('自己输入') && fb.textContent.includes('Type something else'), '「Type something else」显示成「自己输入…」');
+    const b0 = calls.length;
+    await click(fb, '自己输入（新版）');
+    check(calls.length === b0, '点「自己输入…」只展开文本框，不发请求');
+    const fi2 = q('.dlg-free-input');
+    check(!!fi2 && !q('.dlg-free').hidden && document.activeElement === fi2, '自由输入框出现并获得焦点');
+    fi2.value = '都喜欢'; fi2.dispatchEvent(new Event('input'));
+    await click(q('.dlg-free .btn.primary'), '提交回答（新版）');
+    await sleep(120);
+    check(calls.at(-1)?.op === 'choose' && calls.at(-1).body.index === 2 && calls.at(-1).body.text === '都喜欢', '提交 = POST choose {index:2, text:"都喜欢"}');
+    await sleep(200);
+
+    show('ask346:ask_tabs_multi_checked');
+    await raf();
+    const chips = qa('.dlg-card.kind-question .dlg-tabs .chip');
+    check(chips.length === 2 && chips[0].classList.contains('done') && !chips[1].classList.contains('done'), '多题：标签 chip（答过的打勾）');
+    let opts2 = qa('.dlg-card.kind-question .dlg-opts > .dlg-opt');
+    check(opts2.length === 5, '多选题 5 项（3 个选项 + 自己输入 + 下一题）');
+    check(opts2[0].classList.contains('checked') && !opts2[1].classList.contains('checked') && !!opts2[0].querySelector('.dlg-check'), '多选：勾选状态');
+    check(opts2[4].classList.contains('ask-action') && opts2[4].textContent.includes('下一题'), 'Next → 「下一题」按钮');
+    check(opts2[0].classList.contains('cursor'), '终端光标所在项高亮');
+    const b1 = calls.length;
+    await click(opts2[1], '勾选香蕉');
+    check(calls.length === b1 + 1 && calls.at(-1)?.op === 'choose' && calls.at(-1).body.index === 1, '点选项 = choose（终端里 Enter 勾选）');
+    show('ask346:ask_tabs_multi_checked2');
+    await raf();
+    opts2 = qa('.dlg-card.kind-question .dlg-opts > .dlg-opt');
+    check(opts2[1].classList.contains('checked') && opts2[1].classList.contains('cursor') && !opts2[1].disabled, '勾选变化后卡片更新、可以接着点');
+    const nav = qa('.dlg-card.kind-question .card-actions .btn.ghost').filter((b) => /上一题|下一题/.test(b.textContent));
+    check(nav.length === 2, '多题：上一题 / 下一题按钮');
+    await click(nav[1], '下一题 →');
+    check(calls.at(-1)?.op === 'keys' && JSON.stringify(calls.at(-1).body.keys) === '["Right"]', '下一题 = 终端里按 →');
+
+    show('ask346:ask_tabs_submit');
+    await raf();
+    qc2 = q('.dlg-card.kind-question');
+    check(!!qc2 && qc2.textContent.includes('水果: 苹果, 香蕉, 芒果') && qc2.textContent.includes('宠物: 猫'), 'Submit 页：列出各题答案');
+    const sb = qa('.dlg-card.kind-question .dlg-opts > .dlg-opt');
+    check(sb.length === 2 && sb[0].classList.contains('primary') && sb[0].textContent.includes('Submit answers'), 'Submit 页：Submit answers 是主按钮');
+
+    show('ask346:ask_multi');
+    await raf();
+    const sm = qa('.dlg-card.kind-question .dlg-opts > .dlg-opt');
+    check(sm.length === 5 && sm[4].textContent.includes('提交') && (q('.dlg-multi-hint')?.textContent || '').includes('提交'), '单题多选：最后一项是「提交」');
+    await click(sm[3], '自己输入（多选）');
+    const fi3 = q('.dlg-free-input');
+    check(!!fi3 && !q('.dlg-free').hidden && q('.dlg-free .btn.primary').textContent.includes('勾上'), '多选题的自己输入：「填好并勾上」');
+    fi3.value = '紫'; fi3.dispatchEvent(new Event('input'));
+    await click(q('.dlg-free .btn.primary'), '填好并勾上');
+    check(calls.at(-1)?.op === 'choose' && calls.at(-1).body.index === 3 && calls.at(-1).body.text === '紫', '多选题自由输入 = choose {index:3, text:"紫"}');
+    await sleep(250);
+
+    // 「自己输入」框只属于这一道题：填进终端（光标移到 Next）/ 换到下一题 / Submit 页就收起
+    const freeOpen = () => { const b = q('.dlg-free'); return !!b && !b.hidden; };
+    show('ask346:ask_tabs_multi_free_cursor');
+    await raf();
+    await click(q('.dlg-card.kind-question .dlg-opt.free'), '自己输入（多题）');
+    q('.dlg-free-input').value = '芒果'; q('.dlg-free-input').dispatchEvent(new Event('input'));
+    show('ask346:ask_tabs_multi_free_typed');   // 终端里正在填（光标还在这一项上）
+    await raf();
+    check(freeOpen() && q('.dlg-free-input').value === '芒果', '正在填的那一项：输入框和文字保留');
+    show('ask346:ask_tabs_multi_next_cursor');  // 回车后光标移到 Next：已经填好了
+    await raf();
+    check(!freeOpen(), '填好后（光标移到 Next）输入框收起');
+    show('ask346:ask_tabs_multi_free_cursor');
+    await raf();
+    await click(q('.dlg-card.kind-question .dlg-opt.free'), '自己输入（再开一次）');
+    q('.dlg-free-input').value = '西瓜'; q('.dlg-free-input').dispatchEvent(new Event('input'));
+    show('ask346:ask_tabs_second');
+    await raf();
+    check(!freeOpen() && !(q('.dlg-free-input')?.value), '换到下一题：输入框收起、旧文字不带过去');
+    show('ask346:ask_tabs_submit');
+    await raf();
+    check(!freeOpen(), 'Submit 页没有输入框');
+    await sleep(100);
+  }
 
   log('== 5. 权限卡片（Bash）');
   show('dialogs:perm');

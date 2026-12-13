@@ -360,9 +360,12 @@ def _clean_title(t, default: str) -> str:
 
 
 def _dialog_sig(d: Optional[dict]):
+    """按键之后"屏幕有没有响应"的判断用：种类、标题、问题、选项文字与勾选状态（多选题按 Enter 只改勾选；
+    多题提问框换到下一题时选项可能和上一题一样，只有问题变了）。"""
     if not d:
         return None
-    return (d.get("kind"), d.get("title"), tuple(o.get("label") for o in d.get("options") or []))
+    return (d.get("kind"), d.get("title"), d.get("question"),
+            tuple((o.get("label"), o.get("checked")) for o in d.get("options") or []))
 
 
 # ---------------------------------------------------------------------------- 对话框指纹 / 发键守卫
@@ -374,13 +377,17 @@ def _notify_sig(d: Optional[dict]):
     if not d:
         return None
     fp = dialog_fingerprint(d)
+    if d.get("tabs"):
+        # 多题提问框（CLI 2.1.346）：答完一题换到下一题、Submit 页都是同一个框，用户点着往下走不算新的"需要操作"
+        return (fp["kind"], fp["title"], "", (), ())
     free = _free_indexes(d)
     return (fp["kind"], fp["title"], fp["question"], tuple(fp["preview"]),
             tuple(x for i, x in enumerate(fp["labels"]) if i not in free))
 
 
 def _free_indexes(d: Optional[dict]) -> frozenset:
-    """自由输入项（"Type something."）的 index：光标移上去/打字后其文字会变，比对指纹时不看它的 label。"""
+    """自由输入项（"Type something." / CLI 2.1.346 起 "Type something else"）的 index：光标移上去/打字后其文字会变，
+    比对指纹时不看它的 label。"""
     return frozenset(o.get("index") for o in (d or {}).get("options") or [] if o.get("free_text"))
 
 

@@ -1,5 +1,5 @@
 // 应用入口（v2：交互式 Claude Code）：网络 ↔ 渲染核心 ↔ 侧栏/头部/输入框/终端面板
-import { Api, EventStream, takeLoginCode, REMOTE, CREDENTIALS } from './api.js';
+import { Api, ApiError, EventStream, takeLoginCode, REMOTE, CREDENTIALS } from './api.js';
 import { h, icon, spinner, fmtRelTime, fmtSize, basename, truncate } from './dom.js';
 import {
   createState, ensureSession, forgetSession, applyEnvelope, applyToSession, releaseHold, applyHistory, applyScreen, mountSession,
@@ -44,6 +44,7 @@ import { ArchiveNotice, archivedTag } from './autoarchive.js';   // 自动归档
 import { GpuMonitor } from './gpumon.js';   // 服务器作业的 GPU 监控：侧栏「GPU」按钮、右侧 GPU 面板、后台空闲提醒（SPEC §16）
 import { CodexUI, cxIcon } from './codex.js';   // Codex 任务（codexd）：Bash 卡上的任务卡、输入框上方托盘 / 提问钉卡、右侧 Codex 面板（SPEC §17）
 import { sessionCodexCounts } from './codexdata.js';
+import { LoadQueue, loadLimit, backgroundPlan, revives, retryDelay, isDormant } from './loadplan.js';   // 会话事件回放：当前会话优先、其余后台、手机上已退出的按需加载
 
 const $ = (id) => document.getElementById(id);
 const api = new Api({ onAuthLost: (msg) => showAuthLost(msg) });
@@ -63,6 +64,7 @@ const tmuxLabel = () => (config && config.tmux_label) || 'ccr';
 let stream = null;
 let instanceId = '';        // 服务器实例 id（bootstrap 返回），SSE 带 instance=
 let epoch = 0;              // 每次（重新）加载递增；旧加载流程的异步回调据此作废
+let loadQ = null;           // 本轮（epoch）各会话 /events 回放的加载队列（loadplan.js）
 let active = null;          // {type:'session', sid} | {type:'preview', uuid, session, item}
 const drafts = new Map();   // sid -> {text, nav}（nav = 输入框 ↑/↓ 历史的浏览状态，prompthist.js）
 const sentPending = new Map();   // sid -> [{text, n}]：本页发出、transcript 里还没出现的消息（↑/↓ 历史用）
@@ -198,6 +200,7 @@ const state = createState({
   onCodex: (s, res) => { if (codexUI) codexUI.onUpdate(s, res); updateDocTitle(); scheduleUI(); },
   onFlush: minimapFlush,
   onRemoved: (sid, data) => { dropSession(sid); archiveNotice.onRemoved(data); },   // 会话在别的窗口被删除 / 被自动归档（后端推 app/removed）
+  onHeld: (s, env) => onHeldEnvelope(s, env),
 });
 
 // ====================== 启动 / 登录 / 重置 ======================
@@ -230,6 +233,7 @@ async function boot() {
   setBashDecorator((root, t) => codexUI.decorate(root, t));
   // GPU 面板（SPEC §16）：打开时收起预览面板（变成右缘胶囊）、窄窗口收起侧栏抽屉；预览面板重新展开时关掉 GPU 面板
   gpuMon = new GpuMonitor({ api, button: $('gpu-btn'), host: $('app'), toast,
+    openSession: sid => { gpuMon.closePanel(); activate(sid); },
     onOpen: () => { if (pvPanel && !pvPanel.root.hidden) pvPanel.setCollapsed(true); closeSidebarOnNarrow(); } });
   pvPanel = new PreviewPanel({ host: $('app'), onState: () => {
     updateChgBtn();
@@ -311,6 +315,7 @@ function setUpdate(u) {
 /** 拉取 bootstrap，建立 SSE，回放各会话事件。reset 时整体重新调用。 */
 async function loadAll() {
   const my = ++epoch;
+  if (loadQ) { loadQ.stop(); loadQ = null; }
   let b;
   try {
     b = await api.bootstrap();
@@ -332,7 +337,8 @@ async function loadAll() {
   for (const meta of Array.isArray(b.sessions) ? b.sessions : []) {
     if (!meta || !meta.sid || state.removed.has(meta.sid)) continue;   // 本页已删除的（bootstrap 可能取于删除完成之前）
     const s = ensureSession(state, meta.sid, meta);
-    s.hold = true; // 回放完成前暂存 SSE 事件
+    s.hold = true;          // 回放完成前暂存 SSE 事件
+    s.holdDiscard = true;   // 回放请求发出之前的事件不必留（见 render.js ensureSession、loadSessionEvents）
   }
   sysNotify.seed(state.sessions.values());   // 系统通知的基线：之后 done_at / attn_at 变大才通知
   draftStore.gc((Array.isArray(b.sessions) ? b.sessions : []).map((m) => m && m.sid));   // 别处删掉的会话：草稿也删
@@ -355,6 +361,9 @@ async function loadAll() {
   });
   stream.start();
 
+  // 事件回放（loadplan.js）：当前会话先单独加载（activate → ensureLoaded，插队），它加载时后台不开始新的请求；
+  // 其余在后台：没退出的按侧栏顺序、已退出的按最近活动在后；手机远程时已退出 / 出错的不预加载，点开才加载
+  const q = loadQ = new LoadQueue({ limit: loadLimit(REMOTE), load: (sid) => loadSessionEvents(sid, my) });
   const last = localStorage.getItem('ccr.active');
   const keep = active && active.type === 'session' && state.sessions.has(active.sid) ? active.sid : null;
   const first = keep || (last && state.sessions.has(last) ? last : sortedSessions()[0]?.sid);
@@ -362,33 +371,80 @@ async function loadAll() {
   if (first) activate(first);
   else showEmpty();
 
-  await runLimited([...state.sessions.values()].filter((s) => s.hold), 6, (s) => loadSessionEvents(s, my));
-  if (my === epoch) scheduleUI();
+  const rows = flatten(sidebarLayout()).map((sid) => state.sessions.get(sid)).filter((s) => s && s.hold);
+  for (const s of state.sessions.values()) if (s.hold && !rows.includes(s)) rows.push(s);   // 兜底：不在侧栏布局里的也要加载
+  q.start(backgroundPlan(rows.map((s) => ({ sid: s.sid, meta: s.meta })), { remote: REMOTE }).queue);
+  q.idle().then(() => { if (my === epoch) scheduleUI(); });
 }
 
-async function loadSessionEvents(s, my) {
-  try {
-    const r = await api.get(sp(s, '/events'));
-    if (my !== epoch) return;
+/** 还没回放的会话要显示了：立即加载（插队；正在加载的不重复请求） */
+function ensureLoaded(s) {
+  if (s && s.hold && loadQ && state.sessions.get(s.sid) === s) loadQ.urgent(s.sid);
+}
+
+/** 没加载的会话（暂存中）收到信封：手机上没预加载的已退出会话又活了（例如在 Mac 上重新启动）→ 排进后台队列最前面 */
+function onHeldEnvelope(s, env) {
+  if (loadQ && s.holdDiscard && revives(env)) loadQ.enqueue(s.sid, true);
+}
+
+/** 正在显示、还没回放完的会话：时间线顶部「正在加载对话…」（复用历史预览的 .history-loading） */
+function syncLoadMark(s) {
+  if (!s) return;
+  const want = !!(s.hold && s.view);
+  if (want && !s.loadMark) {
+    s.loadMark = h('div', { class: 'history-loading session-loading', role: 'status' }, spinner(), ' 正在加载对话…');
+    s.view.col.insertBefore(s.loadMark, s.view.list);
+  } else if (!want && s.loadMark) {
+    s.loadMark.remove();
+    s.loadMark = null;
+  }
+}
+
+const EVENTS_STALL_MS = 45000;   // 45 秒没有任何进展（响应头或正文）= 卡住了，放弃这次、按重试处理
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 一个会话的事件回放（GET /events）：网络错误 / 超时 / 5xx 按 1 s、3 s、8 s 重试 3 次（loadplan.js retryDelay），
+ *  4xx 不重试；只有最终失败才在时间线里提示。my = 发起时的 epoch，变了（重新加载 / 重置 / 会话失效）就放弃 */
+async function loadSessionEvents(sid, my) {
+  let r = null;
+  let s = null;
+  for (let attempt = 0; ; attempt++) {
+    s = state.sessions.get(sid);
+    if (my !== epoch || api.authLost || !s || !s.hold) return;
+    // 发请求之前到达的 SSE 事件，服务器处理这次请求时都已经有了（在回放里，或已被同类更新的事件取代；按 gseq 去重本来也会跳过）
+    // → 丢掉；从现在起到响应回来之间到达的才可能不在回放里 → 暂存，releaseHold 时按 gseq 去重回放
+    s.held = [];
+    s.holdDiscard = false;
+    try {
+      r = await api.get(sp(s, '/events'), { stall: EVENTS_STALL_MS });
+      if (!r || !Array.isArray(r.events)) throw new ApiError('回放数据不完整', 0);
+      break;
+    } catch (e) {
+      if (my !== epoch || api.authLost || state.sessions.get(sid) !== s) return;
+      const wait = retryDelay(e, attempt);
+      if (wait >= 0) {
+        s.holdDiscard = true;   // 等待期间的事件下一次请求会包含
+        s.held = [];
+        await sleep(wait);
+        continue;
+      }
+      addLocalNotice(s, 'error', '事件回放失败：' + e.message);
+      r = null;
+      break;
+    }
+  }
+  if (my !== epoch || state.sessions.get(sid) !== s) return;
+  if (r) {
     if (r.truncated === true) addLocalNotice(s, 'warn', '更早的实时事件已截断');
-    for (const env of Array.isArray(r.events) ? r.events : []) {
+    for (const env of r.events) {
+      if (!env || typeof env !== 'object') continue;
       if (typeof env.gseq === 'number' && env.gseq > state.lastGseq) state.lastGseq = env.gseq;
       applyToSession(s, env);
     }
-  } catch (e) {
-    if (my !== epoch) return;
-    addLocalNotice(s, 'error', '事件回放失败：' + e.message);
   }
   releaseHold(s);
+  syncLoadMark(s);
   if (isActive(s)) { scrollToBottom(s); onScreen(s); }
-}
-
-async function runLimited(items, limit, fn) {
-  const queue = items.slice();
-  const workers = Array.from({ length: Math.min(limit, queue.length) }, async () => {
-    while (queue.length) await fn(queue.shift());
-  });
-  await Promise.all(workers);
 }
 
 async function beforeReconnect() {
@@ -409,6 +465,8 @@ async function beforeReconnect() {
       if (!m || !m.sid) continue;
       const s = state.sessions.get(m.sid);
       if (s && !s.hold) s.meta = { ...s.meta, ...m };
+      // 手机上没预加载的已退出会话：断线期间又活了（SSE 的回放通常也会带来这条 meta，这里兜底）→ 排进加载队列
+      else if (s && s.holdDiscard && loadQ && !isDormant(m)) loadQ.enqueue(s.sid, true);
     }
     updateDocTitle();
     scheduleUI();
@@ -433,6 +491,7 @@ function resetAll(reason) {
   }
   saveDraft();
   epoch++;
+  if (loadQ) { loadQ.stop(); loadQ = null; }
   closeModelModal();
   for (const s of state.sessions.values()) {
     if (s.view) { s.view.root.remove(); s.view = null; }
@@ -458,8 +517,11 @@ let remoteReady = false;
 function setupRemote(remote) {
   if (remoteReady) return;
   remoteReady = true;
-  loadRemote().then((m) => setExtraSection((a) => Object.assign(m.settingsSection(a, remote), { hideTest: !!remote })))
-    .catch(() => { remoteReady = false; });
+  loadRemote().then((m) => {
+    setExtraSection((a) => Object.assign(m.settingsSection(a, remote), { hideTest: !!remote }));
+    // 手机上：大请求明显变慢（隧道被限速）→ 报给 Mac，由 Mac 决定要不要重建隧道
+    if (REMOTE && remote && typeof m.watchSlowLoads === 'function') m.watchSlowLoads(api, { toast });
+  }).catch(() => { remoteReady = false; });
 }
 
 let authShown = false;
@@ -467,6 +529,7 @@ let authShown = false;
 function showAuthLost(detail) {
   if (detail && /python3 app\.py|会话已失效/.test(detail)) detail = '';
   epoch++;
+  if (loadQ) { loadQ.stop(); loadQ = null; }
   if (stream) { stream.stop(); stream = null; }
   if (REMOTE) {   // 手机：没有窗口可以重新打开 → 配对页
     setConn('auth', '需要配对');
@@ -775,6 +838,8 @@ function activate(sid) {
   mountSession(s, $('chat-host'));
   s.view.root.hidden = false;
   if (isNew) scrollToBottom(s);
+  ensureLoaded(s);    // 还没回放的：立即加载（插队）
+  syncLoadMark(s);
   loadDraft();
   closeSidebarOnNarrow();
   renderAll();

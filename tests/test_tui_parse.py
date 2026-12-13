@@ -4,7 +4,7 @@ import json
 import pathlib
 import unittest
 
-from ccr import tui_parse
+from ccr import session as S_, tui_parse
 from ccr.tui_parse import parse_screen
 
 FIX = pathlib.Path(__file__).resolve().parent.parent / "fixtures"
@@ -1045,3 +1045,120 @@ class TestCli2_1_332(unittest.TestCase):
             if r["dialog"] is None:
                 self.assertTrue(r["input"]["visible"], p.name)
                 self.assertNotIn("⏺", r["status_line"] or "", p.name)
+
+
+ASK346 = _load("tui_screens_ask_2_1_346.ndjson")
+
+
+def A346(name):
+    return parse_screen(ASK346[name]["plain"])
+
+
+class TestAsk2_1_346(unittest.TestCase):
+    """CLI 2.1.346 起的提问框（2026-12-14 真机）："Ask · 标题" / 多题标签行、"Type something else"（行内输入框）、
+    多选 "[ ]" "[✔]" + 不带编号的 Next / Submit、Submit 页。以前这些都认成 generic → 卡片上没有「自己输入」的输入框。"""
+
+    def opts(self, d):
+        return [(o["label"], o["desc"], o.get("checked"), bool(o.get("free_text")), o.get("action")) for o in d["options"]]
+
+    def test_every_screen_is_covered(self):
+        self.assertEqual({n for n, d in ASK346.items() if "plain" in d}, {
+            "ask_single", "ask_single_free_cursor", "ask_single_free_typed", "ask_single_free_pasted_multiline",
+            "ask_multi", "ask_multi_free_typed", "ask_multi_submit_cursor", "ask_tabs_multi", "ask_tabs_multi_checked",
+            "ask_tabs_multi_checked2", "ask_tabs_multi_free_cursor", "ask_tabs_multi_free_typed",
+            "ask_tabs_multi_next_cursor", "ask_tabs_second", "ask_tabs_submit"})
+        for n, d in ASK346.items():
+            if "plain" not in d:
+                continue
+            r = parse_screen(d["plain"])
+            self.assertFalse(r["input"]["visible"], n)
+            self.assertEqual((r["dialog"]["kind"], r["dialog"]["style"]), ("question", "ask"), n)
+            self.assertIsNotNone(S_._dialog_tail_guard(d["plain"]), n)
+
+    def test_single(self):
+        d = A346("ask_single")["dialog"]
+        self.assertEqual((d["header"], d["title"], d["question"], d["tabs"], d["multi"]), ("偏好", "偏好", "你更喜欢猫还是狗？", [], False))
+        self.assertEqual(self.opts(d), [("猫", "我更喜欢猫", None, False, None), ("狗", "我更喜欢狗", None, False, None),
+                                        ("Type something else", "", None, True, None)])
+        self.assertEqual([o["n"] for o in d["options"]], [1, 2, 3])
+        self.assertEqual(tui_parse.selected_index(d), 0)
+        self.assertEqual(d["hints"], "↑/↓ to navigate · enter to select · esc to cancel")
+        self.assertNotIn("review", d)
+
+    def test_single_free_cursor_and_typed(self):
+        d = A346("ask_single_free_cursor")["dialog"]
+        self.assertEqual(tui_parse.selected_index(d), 2)
+        self.assertTrue(d["options"][2]["free_text"])   # 光标在上面时是占位文字，仍认得出
+        self.assertEqual(d["hints"], "↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel")
+        d2 = A346("ask_single_free_typed")["dialog"]
+        self.assertEqual(d2["options"][2]["label"], "都喜欢abc")
+        self.assertEqual(tui_parse.selected_index(d2), 2)
+        # 同一个提问框：比指纹时不看自由输入项（打字会改它的文字）
+        free = S_._free_indexes(d)
+        self.assertTrue(S_.fingerprint_matches(d2, S_.dialog_fingerprint(d), free))
+        d3 = A346("ask_single_free_pasted_multiline")["dialog"]
+        self.assertEqual((d3["title"], d3["question"]), ("周末安排", "周末想去爬山还是看电影？"))
+        self.assertEqual(tui_parse.selected_index(d3), 2)
+        self.assertEqual(len(d3["options"]), 3)
+
+    def test_multi_single_question(self):
+        d = A346("ask_multi")["dialog"]
+        self.assertEqual((d["title"], d["question"], d["multi"]), ("喜欢的颜色", "你喜欢哪些颜色？（可多选）", True))
+        self.assertEqual(self.opts(d), [("红", "红色", False, False, None), ("绿", "绿色", False, False, None),
+                                        ("蓝", "蓝色", False, False, None), ("Type something else", "", False, True, None),
+                                        ("Submit", "", None, False, "submit")])
+        self.assertEqual(d["options"][4]["n"], None)
+        d2 = A346("ask_multi_free_typed")["dialog"]
+        self.assertEqual(self.opts(d2)[3], ("紫", "", True, False, None))
+        self.assertEqual(tui_parse.selected_index(d2), 3)
+        d3 = A346("ask_multi_submit_cursor")["dialog"]
+        self.assertEqual(tui_parse.selected_index(d3), 4)   # 光标停在不带编号的 Submit 上
+        self.assertEqual(d3["hints"], "↑/↓ to navigate · enter to confirm · esc to cancel")
+
+    def test_tabs(self):
+        d = A346("ask_tabs_multi")["dialog"]
+        self.assertEqual(d["tabs"], [{"label": "水果", "done": False}, {"label": "宠物", "done": False}])
+        self.assertEqual((d["header"], d["title"], d["question"]), ("", "水果 / 宠物", "你喜欢哪些水果？（可多选）"))
+        self.assertEqual([o["label"] for o in d["options"]], ["苹果", "香蕉", "橙子", "Type something else", "Next"])
+        self.assertEqual(d["options"][4]["action"], "next")
+        self.assertEqual(d["hints"], "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel")
+        d2 = A346("ask_tabs_multi_checked")["dialog"]
+        self.assertEqual(d2["tabs"][0], {"label": "水果", "done": True})
+        self.assertEqual([o.get("checked") for o in d2["options"]], [True, False, False, False, None])
+        # 勾上第一项后标签多了 ✔：标题 / 指纹不变（choose 的核对、提示音去重）
+        self.assertEqual(d2["title"], d["title"])
+        self.assertTrue(S_.fingerprint_matches(d2, S_.dialog_fingerprint(d)))
+        self.assertNotEqual(S_._dialog_sig(d2), S_._dialog_sig(d))   # 但"终端有响应"看得出来
+        d3 = A346("ask_tabs_multi_checked2")["dialog"]
+        self.assertEqual([o.get("checked") for o in d3["options"]], [True, True, False, False, None])
+        self.assertEqual(tui_parse.selected_index(d3), 1)
+        d4 = A346("ask_tabs_multi_free_cursor")["dialog"]
+        self.assertEqual((tui_parse.selected_index(d4), d4["options"][3]["free_text"]), (3, True))
+        d5 = A346("ask_tabs_multi_free_typed")["dialog"]
+        self.assertEqual(self.opts(d5)[3], ("芒果", "", True, False, None))
+        d6 = A346("ask_tabs_multi_next_cursor")["dialog"]
+        self.assertEqual(tui_parse.selected_index(d6), 4)
+        self.assertEqual(d6["options"][3]["desc"], "")   # "Next" 不会并进上一项的描述
+        d7 = A346("ask_tabs_second")["dialog"]
+        self.assertEqual((d7["title"], d7["question"], d7["multi"]), ("水果 / 宠物", "你更喜欢猫还是狗？", False))
+        self.assertEqual(self.opts(d7)[2], ("Type something else", "", None, True, None))
+        self.assertEqual(S_._notify_sig(d7), S_._notify_sig(d))   # 换题不算新的"需要操作"
+
+    def test_submit_page(self):
+        d = A346("ask_tabs_submit")["dialog"]
+        self.assertEqual(d["tabs"], [{"label": "水果", "done": True}, {"label": "宠物", "done": True}])
+        self.assertEqual(d["review"], ["水果: 苹果, 香蕉, 芒果", "宠物: 猫"])
+        self.assertEqual(d["question"], "")
+        self.assertEqual([o["label"] for o in d["options"]], ["Submit answers", "Cancel"])
+        self.assertEqual(tui_parse.selected_index(d), 0)
+
+    def test_question_with_do_you_want_is_not_permission(self):
+        """问题里有 "Do you want to …" 也还是提问框（Ask 头一行先判断）。"""
+        text = ASK346["ask_single"]["plain"].replace("你更喜欢猫还是狗？", "Do you want to keep the cat?")
+        d = parse_screen(text)["dialog"]
+        self.assertEqual((d["kind"], d["question"]), ("question", "Do you want to keep the cat?"))
+
+    def test_not_ask_head(self):
+        """权限框等其它对话框不会被认成新提问框。"""
+        for name in ("perm", "perm_write", "model", "effort"):
+            self.assertNotEqual(D(name)["dialog"].get("style"), "ask", name)

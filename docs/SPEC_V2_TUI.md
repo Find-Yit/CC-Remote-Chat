@@ -39,6 +39,11 @@
   - 权限（Bash）：`Bash command` / 描述 / `╌╌╌` 包围的预览 `touch /tmp/…` / `Do you want to proceed?` / `❯ 1. Yes` `2. Yes, and always allow access to /tmp from this project` `3. Yes, and switch to auto mode · …` `4. No` / `Esc to cancel · Tab to amend`。
   - 权限（Write）：`Create file` / 文件名 / 预览 / `Do you want to create X?` / `1. Yes` `2. Yes, and switch to accept edits …`（可能折行）`3. No`。按数字键立即选择（实测按 `3` = No 生效）。
   - AskUserQuestion：`☐ 颜色偏好` / 问题 / `❯ 1. 红色`（下一行缩进描述）`2. 蓝色` `3. Type something.` / `────` / `4. Chat about this` / `Enter to select · ↑/↓ to navigate · Esc to cancel`。
+  - AskUserQuestion（**CLI 2.1.346 起**，2026-12-14 真机，`fixtures/tui_screens_ask_2_1_346.ndjson`）：版式整个换了——`Ask · 偏好`（一个问题）或标签行 `Ask  水果 ✔   宠物   Submit`（多个问题；答过的带 ✔，当前标签是反显、纯文本里看不出来）/ 问题（缩进两格）/ `❯ 1. 猫`（下一行缩进描述）`2. 狗` `3. Type something else` / `↑/↓ to navigate · enter to select · esc to cancel`（小写）。没有 `Chat about this`，也没有下边框。
+    - 自由输入项：光标移上去就是行内输入框（`Type something else` 变成占位文字，提示行变成 `… · enter to submit · ctrl+g to edit in VS Code · …`），打字 / 粘贴（bracketed paste，多行也行）直接替换这一行的文字，Enter 提交。
+    - 多选题：选项前有 `[ ]` / `[✔]`，**Enter 和 Space 都是勾选 / 取消**；最后一行是不带编号的 `Next`（多题）或 `Submit`（只有一题），光标可以停在上面（`❯    Next`）。在自由输入项里打字会自动勾上，Enter = 确认、光标移到 Next / Submit。
+    - 多题：单选题 Enter 直接答这一题并换到下一个标签；←/→ 切换标签；最后的 Submit 标签页 = 各题答案（`水果:  苹果, 香蕉, 芒果`）+ `1. Submit answers` `2. Cancel`。
+    - 解析（`tui_parse._parse_ask`）：`kind=question`、`style=ask`、`header`（一题）/ `tabs=[{label, done}]`（多题，`title` = 标签名用 ` / ` 连起来、不含 ✔，勾选不改变指纹）、`multi`、选项的 `checked`、`free_text`（label 以 `Type something` 开头）、末尾的 Next / Submit 是 `n=null`、`action=next|submit` 的选项；Submit 页 `review` = 答案行、`question=""`。
   - 信任目录：无编号选项 `❯ No, exit` / `Yes, I trust this folder` / `Enter to confirm · Esc to cancel`。
   - `/model`：`▔▔▔` 下 `Select model` / `Your pick is the default for new sessions…` / `↑ 2 more` / `3. Fable 5.1   Custom Fable model (claude-fable-5-1[1m])` / `4. Sonnet   Sonnet 5.5 · …`（描述可折行）/ `❯ 5. Haiku ✔   Haiku 5.5 · …` / `↓ 1 more` / `○ Low effort ←/→ to adjust`（按 → 变 `◐ Medium effort (default)`）/ `s to use this session only · Enter to save · Esc to cancel`。列表**只显示可视窗口**，需用 ↑/↓ 滚动收集全部行（完整列表实测为：Default (recommended)、Opus 5.5、Fable 5.1、Sonnet、Haiku、Fable 5.2 (1M)）。
   - `/effort`：`Effort` / `Faster … Smarter` / 滑杆 `─▲───…` / `low  medium  high  xhigh  max` / `Ultracode  off  Tab to toggle` / `←/→ to adjust · s to use this session only · Enter to save · Esc to cancel`。▲ 的列位置对齐到下方档位名。**移到 max 时（2026-11-22 Opus 5.5 实测）**：上方多一行 `May use excessive tokens resulting in long response times or overthinking. Use sparingly for the hardest tasks.`，提示行变成 `←/→ to adjust · Enter to use this session only · Esc to cancel`（没有 s，也不能保存）。
@@ -196,7 +201,7 @@ class AgentLink:
     - `remove_image(sid, n, expect)`：用户点图片条上某张的 ×，**只删这一张**（其它图片和输入框里的文字不动）。`expect` = 前端此刻显示的编号列表，与最新屏幕不一致 / `n` 不在里面 → 409 `images_changed`，同一编号出现两次 → 409 `image_ambiguous`，都是一个键都不按；对话框 / 输入框不可见 / 焦点在子代理列表 → 同 `paste_image`。步骤（每步都先读光标 + 屏幕 `capture cursor:true`，任何一步对不上就停下返回错误，不连续乱按）：① 只用 ← / →（`caret_moves`，每批最多 40 个，guard `{input_box, input_images:expect}`）把光标挪到 `[Image #n]` 后面，每批之后等光标连续两次读到同一位置再算下一批，按了没动 / 12 轮还没到 → 409 `cursor_unknown`（终端没报告光标、光标不在输入框、占位被折行拆开都是这个）；② 退格一次，guard `{input_box, input_images:expect, cursor_image:n}`；③ 等屏幕上的图片变化，必须正好少了 n（否则 409 `remove_unconfirmed`，停下）；④ 整理（尽力而为，失败只在返回里带 `warning`）：光标前后都是空格 / 光标前是空格且在末尾 → 再退格一次（guard `cursor_space`）；在最开头且后面是空格 → → 一次再退格；然后只用 → 把光标挪回输入框末尾（之后的拖入 / 发送都接在末尾）。删完输入框就空了 → 不做④（空输入框里 CLI 可能画灰色建议文字，→ 会把它接受进来）。按键白名单不变（← → 退格本来就有，没有加 End/Home）。返回 `{images, removed, warning?}`，并作废 n 的 `drop_files`。
     - `read_drop_image(sid, token)`：缩略图 / 灯箱读拖入的图片。只认本会话 `drop_files` 里的 token（格式不对 / 不存在 / 已作废 → 404），`ccr.attach.read_image_file`：打开（跟随软链接，与拖入时一致）后 `fstat` 必须是普通文件且 `(st_dev, st_ino)` 与登记时相同（被删、被换成别的文件或指向别处的软链接 → 404）、≤50MB（413）、开头魔数是 png/jpeg/gif/webp（415），Content-Type 按魔数给。白名单作废：claude 退出（编号随进程重来）、`clear_images`、`remove_image`（那一张）、`send_message` 成功之后；会话删除时随会话对象消失。**不是**任意文件读取：只能读本程序刚经 `attach_paths` 校验并粘进 claude 输入框的那几个文件。
   - `send_keys(sid, keys)`：白名单透传（终端面板/对话框按钮用）。
-  - `choose(sid, index, text=None, expect=None)`：针对当前对话框（重新解析最新屏幕）把光标从当前选中项移到 index（Up/Down）再 Enter；信任框同理。**只由用户点击触发**。`expect` = 前端渲染卡片时的对话框指纹 `{kind,title,question,preview,labels}`（空白差异忽略，"Type something." 自由输入项的 label 不比）：导航前、导航每一步、按 Enter 前都与最新屏幕比对，不一致 → 409 `dialog_changed`（一个键都不按）；Enter 还带 guard `tail`（对话框区域 sha1），对话框在最后一刻被换掉也不会按下去。
+  - `choose(sid, index, text=None, expect=None)`：针对当前对话框（重新解析最新屏幕）把光标从当前选中项移到 index（Up/Down）再 Enter；信任框同理。**只由用户点击触发**。`expect` = 前端渲染卡片时的对话框指纹 `{kind,title,question,preview,labels}`（空白差异忽略，"Type something." / "Type something else" 自由输入项的 label 不比）：导航前、导航每一步、按 Enter 前都与最新屏幕比对，不一致 → 409 `dialog_changed`（一个键都不按）；Enter 还带 guard `tail`（对话框区域 sha1），对话框在最后一刻被换掉也不会按下去。
   - `interrupt(sid)`：Escape。
   - `cycle_mode(sid)`：BTab（带 guard `input_box`：Shift+Tab 在权限框里另有含义）。
   - `open_model_picker(sid)`：空闲且无对话框时输入 `/model` 再 Enter（与实测一致：先出现 slash 补全，Enter 打开面板），等待 dialog.kind=model；然后用 ↑ 滚到顶、↓ 逐行收集完整列表，最后回到原光标行；发 `app/model_list` 事件 `{"rows":[{index,n,name,desc,current}],"cursor":index,"effort":{...}}`。面板保持打开。
@@ -251,6 +256,7 @@ class AgentLink:
 - 侧栏归属（§15.2）：`POST /api/sessions` 可带 `"project": true`（放进项目；缺省 / false = 在「聊天」里，非布尔 400）；`POST /api/sessions/<sid>/project` `{"in": bool}` → `{"ok", "in_project"}`（移入 / 移出项目，只改显示；非布尔 400，手机远程口允许）。meta 带 `in_project`。
 - 防休眠（§12.2）：`GET /api/keepawake` → `{enabled, active, working, since, release_in, grace, dry_run, available}`（只读；没有传入 KeepAwake 时 `{available:false, active:false}`）；开关是 `POST /api/config {"keep_awake": bool}`（关掉立即放开；手机远程口 403 `remote_forbidden`）。系统通知（§12.1）：meta 带 `attn_at`（最近一次确认"需要操作"的时间，只在内存里）。
 - 审批时附带说明 / 停止子代理（§4.2）：`POST /api/sessions/<sid>/amend` `{"index":int,"text":str,"expect":{指纹}}` → `{ok, state}`；`POST /api/sessions/<sid>/agents/stop` `{"agent_id"}` → `{ok, agent_id[, warning]}`；`POST /api/sessions/<sid>/agents/stop_all` → `{ok, stopped[, warning]}`。错误码见 §4.2。手机远程口允许（与回答对话框一样，只操作 claude）。
+- 静态文件（`/`、`/static/*`，--dev 的 `/fixtures/*` 同样）：`Cache-Control: no-cache` + 弱 ETag `W/"<sha256 前 32 位>"`（按最终字节算，按（路径、mtime_ns、大小）缓存哈希，文件一变就变）；请求带 `If-None-Match`（逗号列表、`W/` 弱比较、`*`）命中 → 304（无 body，带 ETag、`Cache-Control: no-cache` 与安全头）。浏览器 / WKWebView 每次都来问，但没变就不用重下（`tests/test_server.py::TestStatic::test_etag_and_304`）。手机远程口（私有版）另对文本类响应做 gzip（只在远程口，本机口逐字不变；gzip 与原文共用同一个弱 ETag，带 `Vary: Accept-Encoding`）。
 删除：permission、mode(set)、model(set_model) 旧接口。
 
 ## 5. fake 测试模式
@@ -279,6 +285,11 @@ class AgentLink:
 - **对话框卡片**（消息流底部、输入框上方）：
   - permission：工具名、描述、预览（等宽）、问题；每个选项一个按钮（`choose(index)`）；"Esc 取消"按钮。
   - question：header、问题、选项（label+desc）按钮；`Type something.` 选项点击后显示文本框，提交 = `choose(index)` 后 `paste(text, enter=true)`（后端提供 `POST /message` 即可，或前端先 choose 再 message）。
+    CLI 2.1.346 的新版提问框：`Type something else` 同样显示成「自己输入…」（以前认不出新版式 → generic 卡片、点了只在终端里选中这一项、没有输入框）；
+    多选题选项前画勾选框（点一项 = `choose` = 终端里 Enter 勾选 / 取消），Next / Submit 显示成主按钮「下一题」/「提交」，自由输入的按钮叫「填好并勾上」；
+    多题显示标签 chip（答过的打勾）和「← 上一题」「下一题 →」（= 在终端里按 ← / →，`POST /keys`），Submit 页列出各题答案、`Submit answers` 是主按钮。
+    「自己输入」框只属于当前这道题：换到下一题 / Submit 页、或文字已经填进终端（那一项不再是自由输入项、光标也不在上面）就收起。
+    `_dialog_sig`（按键后判断终端有没有响应）含问题与勾选状态；多题提问框的提示音指纹只看标题（标签名），用户点着往下答不算新的"需要操作"。
   - trust：路径 + 两个选项按钮（原文显示，含"home 目录仅本次有效"说明行）。
   - generic：原文行 + 选项按钮 + 键盘区（↑ ↓ ← → Enter Esc Tab）。
 - **模型/effort**：输入框底栏的胶囊 `[✦ 模型 │ effort]` 显示当前模型与 effort（从 `status_line`/对话框解析，或来自 /model 面板的 current 行与 effort）；胶囊左半（切换模型）→ `POST /model_picker` → 弹窗：完整模型列表（name + desc，✔ 当前）、effort 分段选择（low/medium/high/xhigh/max）、按钮"仅本会话（s）"（主按钮）/"保存为默认（Enter）"/"取消（Esc）"→ `POST /model` 或 `cancel_dialog`。若屏幕出现 model 对话框而非由弹窗打开（用户自己输入 /model），也用同一弹窗呈现。胶囊右半（effort）→ 只调 effort 的弹窗 → `POST /effort`。两半各自 hover / title；已退出、有对话框、运行中、断线时都禁用（title 说明原因）。
@@ -900,6 +911,35 @@ class AgentLink:
   **端到端**：本机用假的 `squeue` / `srun` / `nvidia-smi` 跑总管 + 采样器，核对协议、srun 参数（`--overlap -N 1 -n 1 --ntasks-per-node=1 -J ccr-gpumon`）与关 stdin 后采样器进程全部退出。
 - `tests/test_gpumon.py`：空闲判定（阈值、窗口、中断重新计时）、提醒合并 / 每段一次 / 静音 / 关闭、接口契约字段、历史窗口与增量、GPM 关闭、提示音挂钩、作业消失、step 出错、杂讯、运行条件、ssh 失败退避、静音持久化与 7 天清理、
   进程启停（本机 python 模拟总管：hello / 杂讯 / rescan / gpm 变了重启 / stop）、fake 模式（约 1 分钟一次提醒）、HTTP 路由（认证、400/404、config poke）。
+
+### 16.10 GPU 队列（gpuq）
+
+**场景与红线**　同一个 Slurm 作业里的多个交互会话共享 GPU。队列只调度显式提交给 gpuq 的前台命令。CC Remote Chat 总管只读安装版本和 state.json，不写队列目录，不读 transcript、spec、环境或日志。只有用户点击面板按钮才通过登录节点调用 gpuq，写操作带 `--by user`，最近输出也只在点击后读取。程序绝不自动启动、停止、重载调度器或修改任务。队列集成不向 Claude 发键、不改启动参数、不注入环境变量。§16.0 的采样器保持只读。用户自行运行的独立工具可在提交时只读该会话的 transcript 以确定任务名。
+
+**安装与协议**　单文件 `tools/gpuq/gpuq.py`（Python 3.8+，操作示例见同目录 README）。默认安装到 `~/.gpuq/app/1.0/gpuq.py`，bin/gpuq 固定安装时解释器并加 -I -B，VERSION 存版本号。每个 jobs/J/ 目录权限 0700。
+
+- 客户端先在 tasks/UID/ 写 spec.json 和 env.json（0600），预建空 replies/请求号.json，再把请求文件原子改名放入 inbox/。按文件名顺序处理，写回复并删除请求。默认等待 10 秒，超时保留请求，未分配编号的提交可按 UID 查询。每小时清理超过 24 小时的回复。任务编号 seq 在作业内递增。
+- start 先为不存在的 state.json 原子写占位 `{"v":1,"job":"900001","tasks":[],"gpus":[]}`，避开 NFS 负缓存。登录节点核对作业 RUNNING 后清除 SLURM_CPU_BIND*，脱离终端执行独立的 srun --overlap --cpu-bind=none -N1 -n1 -J gpuq，只用首节点。sbatch 脚本可用 --here。在交互 step 中不启动调度器。通过节点本地 flock 和心跳防止重复实例。
+- 从占位到正常运行后只有调度器原子写 state.json 和 config.json。任务目录另有 record.json（恢复记录）、run.json（runner、任务进程组、启动时间及分配）、exit.json、log 和 runner.log。events.jsonl 按操作记录 by，daemon.log 轮转，srun.log 记录启动输出。环境变量不进入快照、事件或接口。
+- runner 和任务各有独立进程组。任务清除提交环境里的 Claude、tmux、GPU 选择和 Slurm 变量，使用调度器的 Slurm 环境（去掉 CPU 绑定），设置 CUDA_VISIBLE_DEVICES、PCI_BUS_ID 顺序、GPUQ_TASK / GPUQ_JOB 和线程数。取消运行任务时给进程组发一次 TERM，30 秒后仍存活发一次 KILL，发送时间持久化。排空停止写 STOPPED，reload 以 75 退出交给独立循环重启并接管。坏请求单独回复，坏任务单独标失败或丢失，异常写日志。
+- 有 CLAUDE_CODE_SESSION_ID 时只允许提交、查看以及修改本会话任务，--by user 不能覆盖会话身份。名字依次取 -n、GPUQ_NAME、会话标题、目录及命令摘要。
+
+**调度**　默认每 2 秒查一次 GPU 和计算进程，任一查询失败则本轮不启动任务。有计算进程、显存未知或已用至少 1024 MiB 的外部卡不可用。外部释放后需连续空闲 60 秒，队列任务结束后 30 秒内清理干净可立即复用。用户保留卡不再分配，不中断已有任务。等待任务按优先级降序、seq 升序，跳过暂缓和超过非保留卡总数的任务。选最小可用序号，卡不足可让后面任务插空，等待满 30 分钟则为它保留空卡并停止插空。
+
+**快照契约**　时间为调度器节点 Unix 秒，变更时写，心跳至少每 5 秒更新。CLI 首选 45 秒内的心跳。顶层 v=1、job、version、seq、updated_at 和下列字段。占位阶段缺少 daemon 视为未运行。
+
+- daemon 含 pid、host、started_at、heartbeat、stopping、error。config 含 free_grace_s、reserve_after_min、busy_mem_mib、threads_per_gpu、reserved，缺键按默认值补齐。
+- gpus[] 含 index、uuid、mem_used_mib、mem_total_mib、util、state（task / reserved / busy / free）、task、foreign_pids、free_since、usable、usable_in_s。
+- tasks[] 含 seq、uid、name、note、session_id、by、priority、gpus、assigned、state（waiting / held / running / done / failed / cancelled / lost）、position（等待名次从 1 起）、reason、reserving、submitted_at、started_at、ended_at、rc、cmd、cwd。全部未结束任务加最近 24 小时内最多 30 个结束任务。ls --all 另读任务目录。
+
+**监控与接口**
+
+- 总管 hello 增加 gpuq 版本或 null。每 2 秒 stat 各运行作业的 state.json，仅 mtime_ns 或 size 变化时解析，损坏则下轮重试，消失发一次 null。发送 `{"g":"q","j":"900001","state":…}`，只转发约定字段，任务最多 60 个，字符串最多 512 字，运行与等待总数在裁剪前计算。
+- GET /api/gpu/summary 和 GET /api/gpu 增加 queue_running、queue_waiting。后者 jobs[].queue 未安装且无状态时为 null，否则有 installed、alive、daemon、config、gpus、tasks、updated_at 和本作业计数。首次按本机时间与心跳差的绝对值小于 60 秒粗判，观察到心跳变化后按最近 30 秒内是否变化判断。任务 waited、ran 使用快照时间计算。server 按 session_id 匹配会话 claude_ids 并加 ccr_sid、ccr_title，未匹配为 null。
+- POST /api/gpu/queue 接收 jobid、op 以及操作所需的 task、value。任务号 1–6 位数字。prio 的整数 −99…99 转为 =N，字符串 +1、-1、top 原样传递。hold、release、cancel 只需任务号。rename 最多 60 个可打印字符。reserve / unreserve 取 0–63 的整数列表，start 只需作业号。通过 remote.run_remote 在登录 shell 中逐参数引用，超时 30 秒（start 为 90 秒）。返回 ok、msg，成功后通知总管尽快检查状态。
+- GET /api/gpu/queue/log?jobid=900001&task=12&n=40 返回 ok、log，最多 200 行，JSON 不超过 64 KiB。两个接口在手机远程口沿用认证与 Origin 检查，参数非法 400，缺少 GpuMonitor 为 404。
+
+**界面与测试**　作业内卡片上方显示调度器、配置提示、运行、按名次等待、暂缓和默认折叠的最近结束列表。任务名可跳回关联会话，点行展开详情、编辑和最近输出。取消需 4 秒内点两次。卡片显示队列占用与保留操作。侧栏 title 加队列计数，角标仍只数空闲卡。手机沿用面板单列布局。--fake 的 900001 有内存队列，900002 不显示队列。tests/test_gpuq.py 用临时 HOME、假 Slurm、假 GPU 测调度与进程恢复。tests/test_gpumon_remote.py、test_gpumon.py、test_gpumon_ui.py 和 test_remote_access.py 覆盖只读协议、接口与会话、前端纯函数和远程口。
 
 ---
 

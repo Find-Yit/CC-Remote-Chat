@@ -63,20 +63,38 @@ export class Api {
     if (this.onAuthLost) this.onAuthLost(msg || '');
   }
 
-  async request(method, path, body, { auth = true } = {}) {
+  /** stall > 0（毫秒）：超过这么久没有收到任何数据（响应头或一段正文）就放弃 → ApiError(status 0, code 'timeout')；
+   *  正文中途断开也报错（status 0），而不是当成空响应。隧道半开时 fetch 可能一直挂着；只看有没有进展，慢但在动的大响应不受影响 */
+  async request(method, path, body, { auth = true, stall = 0 } = {}) {
     const opts = { method, headers: auth ? this.headers() : {}, credentials: CREDENTIALS, cache: 'no-store' };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
+    const watch = stall > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+    let timer = 0;
+    let stalled = false;
+    const arm = () => { clearTimeout(timer); timer = setTimeout(() => { stalled = true; watch.abort(); }, stall); };
+    const stallErr = () => new ApiError('等了 ' + Math.round(stall / 1000) + ' 秒没有收到数据（网络或隧道可能卡住了）', 0, 'timeout');
+    if (watch) { opts.signal = watch.signal; arm(); }
     let res;
     try {
       res = await fetch(path, opts);
     } catch (e) {
+      clearTimeout(timer);
+      if (stalled) throw stallErr();
       throw new ApiError(REMOTE ? '连不上 Mac（网络、隧道或 Mac 上的应用没在运行）' : '无法连接本地服务（应用可能已退出）', 0);
     }
     let data = null;
-    const text = await res.text().catch(() => '');
+    let text = '';
+    if (watch) {
+      arm();
+      try { text = await readBody(res, arm); } catch (_) {
+        clearTimeout(timer);
+        throw stalled ? stallErr() : new ApiError('响应中途断开（网络或隧道不稳定）', 0);
+      }
+      clearTimeout(timer);
+    } else text = await res.text().catch(() => '');
     if (text) {
       try { data = JSON.parse(text); } catch (_) { data = null; }
     }
@@ -89,7 +107,7 @@ export class Api {
     return data ?? {};
   }
 
-  get(path) { return this.request('GET', path); }
+  get(path, opts) { return this.request('GET', path, undefined, opts); }
   post(path, body = {}) { return this.request('POST', path, body); }
   patch(path, body = {}) { return this.request('PATCH', path, body); }
   del(path) { return this.request('DELETE', path); }
@@ -115,6 +133,21 @@ export class Api {
   bootstrap() { return this.get('/api/bootstrap'); }
 
   sessionPath(sid, tail = '') { return '/api/sessions/' + encodeURIComponent(sid) + tail; }
+}
+
+/** 逐块读完响应正文（每收到一块调用 onChunk，用来续上「没有进展」计时）；没有 ReadableStream 时退回 res.text() */
+async function readBody(res, onChunk) {
+  if (!res.body || typeof res.body.getReader !== 'function' || typeof TextDecoder !== 'function') return res.text();
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let out = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    onChunk();
+    out += dec.decode(value, { stream: true });
+  }
+  return out + dec.decode();
 }
 
 // ====================== SSE（fetch + ReadableStream） ======================

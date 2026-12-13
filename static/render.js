@@ -57,6 +57,9 @@ export function createState(opts = {}) {
     onCodex: opts.onCodex || null,   // Codex 任务（§17）：(s, res) res = codexdata.applyCodexEvent 的返回值
     onFlush: opts.onFlush || null,   // 条目写进 DOM / 补渲染之后（左侧 prompt 小格子据此重建，见 minimap.js）
     onRemoved: opts.onRemoved || null,   // 后端推来 app/removed（会话在别处被删除 / 被自动归档）：(sid, data) => 移除界面
+    // 会话还没加载完（hold）时收到的信封：(s, env)。只通知，不改 s.meta / s.lastGseq（见 applyEnvelope）；app.js 据此把
+    // 手机上没预加载的已退出会话在它又活过来时排进加载队列（loadplan.js）
+    onHeld: opts.onHeld || null,
     removed: new Set(),   // 本页已删除的 sid（sid 是随机的、不会复用）：之后到达的任何事件都不能把它"复活"
   };
 }
@@ -87,7 +90,9 @@ export function ensureSession(state, sid, meta) {
     meta: { ...DEFAULT_META, sid, ...(meta || {}) },
     readOnly: false,
     lastGseq: 0,
-    hold: false, held: [],
+    // hold = 事件回放（/events）完成前暂存 SSE 事件；holdDiscard = 回放请求还没发出：这期间的事件不必留（发请求时服务器的缓冲
+    // 已经包含它们，或已被同类更新的事件取代 → 按 gseq 去重本来也会跳过），只有请求发出之后到达的才进 held
+    hold: false, held: [], holdDiscard: false,
     items: [], tools: new Map(), orphanResults: new Map(), entryIds: new Set(), transcriptId: null,
     dirty: new Set(), view: null, renderStart: 0, renderedTo: 0, needsReorder: false,
     // 屏幕
@@ -126,7 +131,13 @@ export function applyEnvelope(state, env) {
   if (state.removed.has(env.sid)) return null;
   if (!state.sessions.has(env.sid) && !createsSession(env)) return null;
   const s = ensureSession(state, env.sid, null);
-  if (s.hold) { s.held.push(env); return s; }
+  if (s.hold) {
+    // 暂存期间不改 s.meta / s.lastGseq：applyToSession 按 gseq 去重，提前推进会吞掉之后回放的旧事件；
+    // applyApp 的 meta 分支要看到真实的状态跃迁
+    if (!s.holdDiscard) s.held.push(env);
+    if (state.onHeld) state.onHeld(s, env);
+    return s;
+  }
   applyToSession(s, env);
   return s;
 }
@@ -160,6 +171,7 @@ export function applyToSession(s, env) {
 /** 释放暂存（首屏回放完成后调用） */
 export function releaseHold(s) {
   s.hold = false;
+  s.holdDiscard = false;
   const held = s.held;
   s.held = [];
   for (const env of held) applyToSession(s, env);
@@ -1035,13 +1047,14 @@ function renderTail(s) {
 
 // ---------- 对话框卡片 ----------
 
-const TYPE_SOMETHING_RE = /^type something\.?$/i;
+const TYPE_SOMETHING_RE = /^type something( else)?\.?$/i;   // CLI 2.1.346 起是 "Type something else"
 
 function dialogKey(d) {
-  const opts = Array.isArray(d.options) ? d.options.map((o) => [o.index, o.n, o.label, o.desc]) : [];
+  const opts = Array.isArray(d.options) ? d.options.map((o) => [o.index, o.n, o.label, o.desc, o.checked, o.action]) : [];
+  const ask = d.kind === 'question' ? [d.tabs, d.review, d.multi] : null;
   const lines = (d.kind === 'trust' || d.kind === 'generic' || d.kind === 'effort')
     ? (Array.isArray(d.lines) ? d.lines.map((l) => String(l).replace(/❯/g, ' ').trimEnd()) : []) : [];
-  return JSON.stringify([d.kind, d.title, d.tool, d.question, d.header, d.path, d.preview, d.hints, opts, d.kind === 'effort' ? null : lines]);
+  return JSON.stringify([d.kind, d.title, d.tool, d.question, d.header, d.path, d.preview, d.hints, opts, d.kind === 'effort' ? null : lines, ask]);
 }
 
 function renderDialogSlot(s) {
@@ -1056,7 +1069,16 @@ function renderDialogSlot(s) {
   if (key !== v.dialogKey) {
     // 同类对话框内容变化（例如光标移到自由输入项后行文字变化）时保留用户已输入的文字，但清除“提交中”
     const prev = s.dialogUi && s.dialogUi.kind === d.kind ? s.dialogUi : null;
-    const ui = { key, kind: d.kind, freeIndex: prev ? prev.freeIndex : null, freeText: prev ? prev.freeText : '',
+    // 提问框的「自己输入」只在还是同一道题、那一项还是自由输入项（或光标停在上面：正在输入）时保留；
+    // 换到下一题 / Submit 页、或文字已经填进终端（多选题回车后光标移到 Next）就收起，免得旧文字出现在下一题里
+    const qkey = d.kind === 'question' ? JSON.stringify([d.title, d.question, Array.isArray(d.review)]) : '';
+    let freeIndex = prev ? prev.freeIndex : null;
+    let freeText = prev ? prev.freeText : '';
+    if (freeIndex != null && d.kind === 'question') {
+      const fo = optionsOf(d).find((o) => o.index === freeIndex);
+      if (prev.qkey !== qkey || !fo || !(fo.free_text || fo.selected)) { freeIndex = null; freeText = ''; }
+    }
+    const ui = { key, kind: d.kind, qkey, freeIndex, freeText,
       amendIndex: prev ? prev.amendIndex : null, amendText: prev ? prev.amendText : '' };
     ui.pending = false;
     ui.error = '';
@@ -1132,8 +1154,10 @@ function dialogAction(s, name, ...args) {
 
 function optButton(s, o, cls) {
   const label = (o.n != null ? o.n + '. ' : '') + String(o.label ?? '');
-  const b = h('button', { class: 'dlg-opt dlg-act' + (cls ? ' ' + cls : ''), type: 'button', dataset: { optIndex: String(o.index) }, title: '选择此项（在终端里移动光标并按 Enter）' },
-    h('span', { class: 'dlg-opt-label' }, label),
+  const check = typeof o.checked === 'boolean';   // 多选题（CLI 2.1.346 "[ ]" / "[✔]"）：Enter = 勾选 / 取消
+  const b = h('button', { class: 'dlg-opt dlg-act' + (cls ? ' ' + cls : '') + (check && o.checked ? ' checked' : ''), type: 'button', dataset: { optIndex: String(o.index) },
+    title: check ? (o.checked ? '取消勾选' : '勾选') + '（在终端里移动光标并按 Enter）' : '选择此项（在终端里移动光标并按 Enter）' },
+    h('span', { class: 'dlg-opt-label' }, check ? h('span', { class: 'dlg-check', 'aria-hidden': 'true' }, o.checked ? '✓' : '') : null, label),
     o.desc ? h('span', { class: 'dlg-opt-desc' }, String(o.desc)) : null);
   b.addEventListener('click', () => dialogAction(s, 'choose', o.index));
   return b;
@@ -1217,13 +1241,16 @@ function permissionCard(s, d) {
     h('div', { class: 'card-actions' }, escButton(s), d.hints ? h('span', { class: 'muted small-text' }, String(d.hints)) : null, h('span', { class: 'dlg-status' })));
 }
 
+const ASK_ACTION_LABEL = { next: '下一题', submit: '提交' };
+
 function questionCard(s, d) {
   const ui = s.dialogUi;
   const opts = optionsOf(d);
+  const multi = !!d.multi;
   const freeBox = h('div', { class: 'dlg-free', hidden: ui.freeIndex == null });
   const input = h('textarea', { class: 'input dlg-free-input', rows: '2', name: 'free-answer', 'aria-label': '自由输入回答', placeholder: '输入你的回答（Enter 提交 · Shift+Enter 换行）' });
   input.value = ui.freeText || '';
-  const submit = h('button', { class: 'btn primary small dlg-act', type: 'button' }, '提交回答');
+  const submit = h('button', { class: 'btn primary small dlg-act', type: 'button' }, multi ? '填好并勾上' : '提交回答');
   const doSubmit = () => {
     const text = input.value.trim();
     if (!text || ui.freeIndex == null) { input.focus(); return; }
@@ -1237,9 +1264,11 @@ function questionCard(s, d) {
   const cancelFree = h('button', { class: 'btn ghost small', type: 'button' }, '收起');
   cancelFree.addEventListener('click', () => { ui.freeIndex = null; freeBox.hidden = true; });
   freeBox.append(input, h('div', { class: 'card-actions' }, submit, cancelFree,
-    h('span', { class: 'muted small-text' }, '提交 = 在终端里选中“Type something.”、粘贴文字并回车')));
+    h('span', { class: 'muted small-text' }, multi
+      ? '提交 = 在终端里选中「自己输入」这一项、粘贴文字并回车（多选题里这一项会被勾上，选好后再点「' + (ASK_ACTION_LABEL[(opts.find((o) => o.action) || {}).action] || '提交') + '」）'
+      : '提交 = 在终端里选中「自己输入」这一项、粘贴文字并回车')));
   const buttons = opts.map((o) => {
-    if (o.free_text === true || TYPE_SOMETHING_RE.test(String(o.label || '').trim())) {
+    if (o.free_text === true || (!o.action && TYPE_SOMETHING_RE.test(String(o.label || '').trim()))) {
       // 自由输入：点击只展开文本框（不发请求）；提交时才 choose(index) + 发送文字
       const b = h('button', { class: 'dlg-opt dlg-act free', type: 'button', dataset: { optIndex: String(o.index) } },
         h('span', { class: 'dlg-opt-label' }, (o.n != null ? o.n + '. ' : '') + '自己输入…'),
@@ -1247,14 +1276,42 @@ function questionCard(s, d) {
       b.addEventListener('click', () => { ui.freeIndex = o.index; freeBox.hidden = false; input.focus(); });
       return b;
     }
-    return optButton(s, o);
+    if (o.action) {
+      // 多选题最后不带编号的 "Next" / "Submit"（CLI 2.1.346）：光标移过去按 Enter
+      const b = optButton(s, { ...o, label: ASK_ACTION_LABEL[o.action] || o.label, desc: '终端里的「' + o.label + '」' }, 'primary ask-action');
+      return b;
+    }
+    return optButton(s, o, o.label === 'Submit answers' && Array.isArray(d.review) ? 'primary' : '');
   });
+  const tabs = Array.isArray(d.tabs) && d.tabs.length ? d.tabs : null;
+  let nav = null;
+  if (tabs) {
+    // 多题提问框：标签之间用 ←/→ 切换（= 在终端里按方向键；不提交任何答案）
+    const key = (k) => {
+      const fn = s.state.actions && s.state.actions.keys;
+      if (!fn || ui.pending) return;
+      Promise.resolve().then(() => fn(s, [k])).catch((err) => {
+        if (s.dialogUi !== ui) return;
+        ui.error = (err && err.message) || String(err);
+        updatePending(s);
+      });
+    };
+    const prev = h('button', { class: 'btn ghost small dlg-act', type: 'button', title: '在终端里按 ←' }, '← 上一题');
+    const next = h('button', { class: 'btn ghost small dlg-act', type: 'button', title: '在终端里按 →' }, '下一题 →');
+    prev.addEventListener('click', () => key('Left'));
+    next.addEventListener('click', () => key('Right'));
+    nav = [prev, next];
+  }
   return dlgShell('question', 'question', 'Claude 想问你',
-    d.header ? h('div', { class: 'dlg-sub' }, h('span', { class: 'chip' }, String(d.header))) : null,
+    tabs ? h('div', { class: 'dlg-sub dlg-tabs' }, tabs.map((t) => h('span', { class: 'chip' + (t.done ? ' done' : ''), title: t.done ? '已作答' : '未作答' }, String(t.label ?? '') + (t.done ? ' ✓' : '')))) : null,
+    !tabs && d.header ? h('div', { class: 'dlg-sub' }, h('span', { class: 'chip' }, String(d.header))) : null,
     d.question ? h('div', { class: 'dlg-question' }, String(d.question)) : null,
+    Array.isArray(d.review) ? h('div', { class: 'dlg-review' }, h('div', { class: 'dlg-question' }, '确认答案'),
+      d.review.length ? d.review.map((l) => h('div', { class: 'dlg-review-row' }, String(l))) : h('div', { class: 'muted small-text' }, '（终端里没有列出答案）')) : null,
+    multi ? h('div', { class: 'muted small-text dlg-multi-hint' }, '多选：点一项勾选 / 取消，选好后点「' + (ASK_ACTION_LABEL[(opts.find((o) => o.action) || {}).action] || '提交') + '」') : null,
     h('div', { class: 'dlg-opts' }, buttons),
     freeBox,
-    h('div', { class: 'card-actions' }, escButton(s), d.hints ? h('span', { class: 'muted small-text' }, String(d.hints)) : null, h('span', { class: 'dlg-status' })));
+    h('div', { class: 'card-actions' }, escButton(s), nav, d.hints ? h('span', { class: 'muted small-text' }, String(d.hints)) : null, h('span', { class: 'dlg-status' })));
 }
 
 function trustCard(s, d) {

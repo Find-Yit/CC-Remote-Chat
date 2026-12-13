@@ -36,6 +36,15 @@ def fx(name, idx=-1):
     return [x.rstrip() for x in SCREENS[name][idx]]
 
 
+def ask346(name):
+    """CLI 2.1.346 提问框的真机画面（rstrip）。"""
+    for line in (FIX / "tui_screens_ask_2_1_346.ndjson").read_text(encoding="utf-8").splitlines():
+        d = json.loads(line)
+        if d.get("name") == name:
+            return [x.rstrip() for x in d["plain"].split("\n")]
+    raise KeyError(name)
+
+
 def block(lines, start_pred, n):
     for i, x in enumerate(lines):
         if start_pred(x):
@@ -254,8 +263,14 @@ class ScreenFixtureTests(Base):
         self.submit(a, "请 /ask")
         self.run_turn(a)
         self.assertEqual(a.dialog.kind, "ask")
-        start = lambda x: x.startswith(" ☐")
-        self.assertEqual(block(self.frame(a), start, 13), block(fx("model_down", 0), start, 13))
+        # CLI 2.1.346 的提问框（真机 fixtures/tui_screens_ask_2_1_346.ndjson 的 ask_single，换成 fake 的题目）
+        start = lambda x: x.startswith("  Ask · ")
+        want = block(ask346("ask_single"), start, 10)
+        subst = [("我更喜欢猫", "选择红色"), ("我更喜欢狗", "选择蓝色"), ("你更喜欢猫还是狗？", "你更喜欢红色还是蓝色？"),
+                 ("1. 猫", "1. 红色"), ("2. 狗", "2. 蓝色"), ("Ask · 偏好", "Ask · 颜色偏好")]
+        for a_, b_ in subst:
+            want = [x.replace(a_, b_) for x in want]
+        self.assertEqual(block(self.frame(a), start, 10), want)
         a.on_key("Escape")
         self.run_turn(a)
         got = [x.rstrip() for x in a.frame()]
@@ -270,8 +285,9 @@ class ScreenFixtureTests(Base):
         a.on_key("Down")
         a.on_key("Enter")  # 空文本：不提交
         self.assertEqual(a.dialog.kind, "ask")
+        self.assertIn("  ❯ 3. Type something else", self.frame(a))
         a.feed(b"\x1b[200~\xe7\xbb\xbf\xe8\x89\xb2 y\x1b[201~")  # 粘贴"绿色 y"
-        self.assertIn("❯ 3. 绿色 y", self.frame(a))
+        self.assertIn("  ❯ 3. 绿色 y", self.frame(a))
         a.on_key("Enter")
         self.run_turn(a)
         self.assertIn("  ⎿ \xa0· 你更喜欢红色还是蓝色？ → 绿色 y", [x.rstrip() for x in a.frame()])

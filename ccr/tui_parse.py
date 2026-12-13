@@ -682,6 +682,71 @@ def _parse_question(body: List[str], d: Dict) -> None:
     d["options"] = opts
 
 
+# CLI 2.1.346 起的提问框（AskUserQuestion，fixtures/tui_screens_ask_2_1_346.ndjson，2026-12-14 真机）：
+#   头一行 "Ask · 偏好"（一个问题）或标签行 "Ask  水果 ✔   宠物   Submit"（多个问题；答过的带 ✔，当前标签是反显、
+#   纯文本里看不出来）；问题缩进两格；选项 "❯ 1. 猫" + 缩进描述；自由输入项 "Type something else"（光标移上去就是
+#   行内输入框，打的字直接替换这行文字）；多选题选项前有 "[ ]" / "[✔]"，最后一行是不带编号的 "Next"（多题）或
+#   "Submit"（一题），光标可以停在上面；多题最后的 Submit 标签页 = 各题答案 + "1. Submit answers" "2. Cancel"。
+#   没有 "Chat about this"，也没有下边框；提示行是小写的 "↑/↓ to navigate · enter to select · esc to cancel"。
+_ASK_HEAD_RE = re.compile(r"^Ask(?:\s+·\s+(\S.*)|\s{2,}(\S.*?)\s{2,}Submit(?:\s+✔)?)$")
+_ASK_CHECK_RE = re.compile(r"^\[([ ✔✓xX×])\]\s*(.*)$")
+_ASK_ACTION_RE = re.compile(r"^\s*(❯)?\s*(Next|Submit)\s*$")
+ASK_SUBMIT_LABELS = ("Submit answers", "Cancel")
+
+
+def _ask_head(content: List[str]):
+    head = next((l.strip() for l in content if l.strip()), "")
+    return _ASK_HEAD_RE.match(head)
+
+
+def _parse_ask(body: List[str], d: Dict, m) -> None:
+    d["kind"] = "question"
+    d["style"] = "ask"
+    if m.group(1) is not None:
+        header, tabs = m.group(1).strip(), []
+    else:
+        tabs = []
+        for t in re.split(r"\s{2,}", m.group(2).strip()):
+            done = t.endswith("✔")
+            tabs.append({"label": t[:-1].strip() if done else t.strip(), "done": done})
+        header = ""
+    d["header"] = header
+    d["tabs"] = tabs
+    # 标题不含 ✔：多选题勾上第一项时标签会多一个 ✔，同一个提问框的指纹不能因此变化（choose 的核对、提示音去重）
+    d["title"] = header or " / ".join(t["label"] for t in tabs)
+    hi = next(i for i, l in enumerate(body) if l.strip())
+    rest = body[hi + 1:]
+    first_opt = next((i for i, l in enumerate(rest) if _OPT_RE.match(l)), len(rest))
+    pre = [" ".join(l.split()) for l in rest[:first_opt] if l.strip()]
+    olines, action = [], None
+    for l in rest[first_opt:]:
+        am = _ASK_ACTION_RE.match(l)
+        if am:
+            action = {"label": am.group(2), "selected": bool(am.group(1))}
+            olines.append("")   # 不能并进上一项的描述
+        else:
+            olines.append(l)
+    opts = _parse_numbered_options(olines, "desc")
+    multi = False
+    for o in opts:
+        cm = _ASK_CHECK_RE.match(o["label"])
+        if cm:
+            multi = True
+            o["checked"] = cm.group(1) != " "
+            o["label"] = cm.group(2).strip()
+        o["free_text"] = o["label"].startswith("Type something")
+    if action is not None:
+        opts.append({"index": len(opts), "n": None, "label": action["label"], "desc": "",
+                     "selected": action["selected"], "action": action["label"].lower(), "free_text": False})
+    d["multi"] = multi
+    d["options"] = opts
+    if tuple(o["label"] for o in opts) == ASK_SUBMIT_LABELS:
+        d["review"] = pre        # Submit 标签页：各题的答案（"水果: 苹果, 香蕉"）
+        d["question"] = ""
+    else:
+        d["question"] = " ".join(pre)
+
+
 def _parse_trust(body: List[str], d: Dict) -> None:
     d["kind"] = "trust"
     path = None
@@ -712,6 +777,8 @@ def _parse_dialog(region: List[str]) -> Dict:
             _parse_effort(content, d)
         elif any("trust this folder" in l for l in content) or any("Accessing workspace" in l for l in content):
             _parse_trust(content, d)
+        elif _ask_head(content) and any(_OPT_RE.match(l) for l in content):
+            _parse_ask(content, d, _ask_head(content))   # 在权限框之前：问题里也可能有 "Do you want to"
         elif any(s.startswith("Do you want to") for s in stripped) and any(_OPT_RE.match(l) for l in content):
             _parse_permission(content, d)
         elif stripped and re.match(r"^[←→\s]*[☐☒✔✓■□]\s*\S", stripped[next(

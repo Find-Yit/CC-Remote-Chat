@@ -556,6 +556,54 @@ class TestStatic(Base):
         self.assertIn("javascript", r.getheader("Content-Type"))
         self.assertEqual(self.req("GET", "/static/dev/fixture.html")[3], b"<p>dev</p>")
 
+    def test_etag_and_304(self):
+        """静态文件带弱 ETag；If-None-Match 命中 → 304（无 body、带 ETag / no-cache / 安全头）；内容变了 ETag 跟着变。"""
+        st, _, r, raw = self.req("GET", "/static/app.js", auth=False)
+        self.assertEqual((st, raw), (200, b"console.log(1)"))
+        etag = r.getheader("ETag")
+        self.assertRegex(etag, r'^W/"[0-9a-f]{32}"$')
+        self.assertEqual(r.getheader("Cache-Control"), "no-cache")
+        self.assertIsNone(r.getheader("Content-Encoding"))   # 本机口不压缩
+        self.assertIsNone(r.getheader("Vary"))
+        for inm in (etag, etag[2:], '"nope", ' + etag, "*"):   # 原样、去掉 W/（弱比较）、列表、*
+            st, _, r, raw = self.req("GET", "/static/app.js", auth=False, headers={"If-None-Match": inm})
+            self.assertEqual((st, raw), (304, b""), inm)
+            self.assertEqual(r.getheader("ETag"), etag)
+            self.assertEqual(r.getheader("Cache-Control"), "no-cache")
+            self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+        st, _, r, raw = self.req("GET", "/static/app.js", auth=False, headers={"If-None-Match": 'W/"nope"'})
+        self.assertEqual((st, raw), (200, b"console.log(1)"))
+        # keep-alive 上 304 之后照常处理下一个请求（304 没有 body，不能把连接读乱）
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        for inm, want in ((etag, 304), (None, 200), (etag, 304)):
+            h = {"Host": self.host}
+            if inm:
+                h["If-None-Match"] = inm
+            conn.request("GET", "/static/app.js", headers=h)
+            rr = conn.getresponse()
+            self.assertEqual((rr.status, rr.read()), (want, b"" if want == 304 else b"console.log(1)"))
+        # 文件内容变了（大小 / mtime 都变）→ 新 ETag，旧的不再 304
+        p = self.static / "app.js"
+        p.write_text("console.log(22)", encoding="utf-8")
+        os.utime(p, ns=(time.time_ns(), time.time_ns() + 1_000_000))
+        st, _, r, raw = self.req("GET", "/static/app.js", auth=False, headers={"If-None-Match": etag})
+        self.assertEqual((st, raw), (200, b"console.log(22)"))
+        self.assertNotEqual(r.getheader("ETag"), etag)
+        # index.html 也有 ETag，且与 app.js 不同
+        st, _, r, _ = self.req("GET", "/", auth=False)
+        self.assertTrue(r.getheader("ETag").startswith('W/"'))
+        self.assertNotEqual(r.getheader("ETag"), etag)
+
+    def test_etag_helpers(self):
+        self.assertTrue(S._etag_matches('W/"a"', 'W/"a"'))
+        self.assertTrue(S._etag_matches('"a"', 'W/"a"'))
+        self.assertTrue(S._etag_matches(' "b" ,W/"a"', 'W/"a"'))
+        self.assertTrue(S._etag_matches("*", 'W/"a"'))
+        self.assertFalse(S._etag_matches('"b"', 'W/"a"'))
+        self.assertFalse(S._etag_matches("", 'W/"a"'))
+        self.assertFalse(S._etag_matches(None, 'W/"a"'))
+
     def test_traversal_blocked(self):
         bad = ["/static/../outside.txt", "/static/%2e%2e/outside.txt", "/static/..%2foutside.txt",
                "/static/dev/../../outside.txt", "/static/dev/%2e%2e/%2e%2e/outside.txt",

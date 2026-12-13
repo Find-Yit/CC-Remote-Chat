@@ -1051,17 +1051,20 @@ class FakeClaude(object):
         d.amend_on = bool(d.amends.get(cursor))
 
     def ask_lines(self, W):
+        """CLI 2.1.346 的提问框（fixtures/tui_screens_ask_2_1_346.ndjson）：头一行 "Ask · 标题"、问题缩进两格、
+        自由输入项 "Type something else"（光标移上去就是行内输入框）、没有 "Chat about this"、提示行小写。"""
         d = self.dialog
-        out = [" ☐ " + ASK_Q["header"], "", ASK_Q["question"], ""]
-        labels = [o["label"] for o in ASK_Q["options"]] + [d.typed or "Type something."]
+        out = ["  Ask · " + ASK_Q["header"], "", "  " + ASK_Q["question"]]
+        labels = [o["label"] for o in ASK_Q["options"]] + [d.typed or "Type something else"]
         descs = [o["description"] for o in ASK_Q["options"]] + [None]
         for i, label in enumerate(labels):
-            out.append(("❯ " if d.cursor == i else "  ") + "%d. %s" % (i + 1, label))
+            out.append(("  ❯ " if d.cursor == i else "    ") + "%d. %s" % (i + 1, label))
             if descs[i]:
-                out.append("     " + descs[i])
-        out.append("─" * W)
-        out.append(("❯ " if d.cursor == 3 else "  ") + "4. Chat about this")
-        out += ["", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+                out.append("       " + descs[i])
+        if d.cursor == 2:
+            out += ["", "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel"]
+        else:
+            out += ["", "  ↑/↓ to navigate · enter to select · esc to cancel"]
         return out
 
     def model_lines(self, W):
@@ -2254,13 +2257,13 @@ class FakeClaude(object):
         if k == "Up":
             d.cursor = max(0, d.cursor - 1)
         elif k == "Down":
-            d.cursor = min(3, d.cursor + 1)
-        elif k in ("1", "2"):
+            d.cursor = min(2, d.cursor + 1)
+        elif k in ("1", "2") and d.cursor != 2:
             self.resolve(ASK_Q["options"][int(k) - 1]["label"])
-        elif k == "3":
+        elif k == "3" and d.cursor != 2:
             d.cursor = 2
-        elif k == "4":
-            self.resolve("__chat__")
+        elif d.cursor == 2 and len(k) == 1 and k.isdigit():
+            d.typed += k   # 在行内输入框里：数字就是文字
         elif k == "BSpace" and d.cursor == 2:
             d.typed = d.typed[:-1]
         elif k == "Space" and d.cursor == 2:
@@ -2268,11 +2271,8 @@ class FakeClaude(object):
         elif k == "Enter":
             if d.cursor < 2:
                 self.resolve(ASK_Q["options"][d.cursor]["label"])
-            elif d.cursor == 2:
-                if d.typed.strip():
-                    self.resolve(d.typed.strip())
-            else:
-                self.resolve("__chat__")
+            elif d.typed.strip():
+                self.resolve(d.typed.strip())
         elif k in ("Escape", "C-c"):
             self.resolve(None)
 

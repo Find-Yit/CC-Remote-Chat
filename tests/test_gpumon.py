@@ -208,6 +208,29 @@ class MonitorTests(unittest.TestCase):
                "left": "2:00", "ngpus": 2, "name": "train"}] + list(extra)
         self.feed({"g": "hello", "v": 1}, {"g": "jobs", "jobs": js})
 
+    def test_queue_watch(self):
+        self.jobs()
+        view = lambda: self.m.snapshot()["jobs"][0]["queue"]
+        self.assertIsNone(view())
+        self.feed(dict(g="hello", gpuq="1.0"))
+        self.assertFalse(view()["alive"])
+        data = dict(daemon=dict(heartbeat=T0-70), updated_at=300,
+                    tasks=[dict(state="running", submitted_at=80, started_at=100)])
+        msg = dict(g="q", j="123456", state=data)
+        self.feed(msg)
+        self.assertFalse(view()["alive"])
+        data["daemon"]["heartbeat"] += 1
+        self.feed(msg)
+        self.assertTrue(view()["alive"])
+        t = view()["tasks"][0]
+        self.assertEqual((t["waited"], t["ran"]), (20, 200))
+        self.clock.adv(31)
+        self.feed(msg)
+        self.assertFalse(view()["alive"])
+        self.assertEqual(self.m.summary()["queue_running"], 1)
+        self.feed(dict(msg, state=None))
+        self.assertEqual(view()["tasks"], [])
+
     def sample(self, util=(50, 0), jobid="123456", node="n1", gpm=True):
         rows = []
         for i, u in enumerate(util):
@@ -234,7 +257,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual((snap["enabled"], snap["state"], snap["interval"], snap["gpm"]), (True, "running", 2, True))
         job = snap["jobs"][0]
         self.assertEqual(set(job), {"jobid", "name", "nodes", "ngpus", "elapsed", "left", "muted", "state", "error",
-                                    "started_at", "gpus"})
+                                    "started_at", "gpus", "queue"})
         self.assertEqual((job["jobid"], job["name"], job["state"], job["started_at"]), ("123456", "train", "running", T0))
         g = job["gpus"][0]
         want = {"key", "node", "index", "uuid", "name", "t", "util", "mem_util", "power_w", "power_limit_w", "temp_c",
@@ -529,10 +552,73 @@ class GpuRouteTests(TS.Base):
         self.gm.tick()
         self.srv.gpumon = self.gm
 
+    def test_queue_controls(self):
+        post = lambda **kw: self.req("POST", "/api/gpu/queue", {"jobid": "900001", **kw})
+        get = lambda: self.req("GET", "/api/gpu")[1]
+        a, b = get()["jobs"]
+        self.assertIsNone(b["queue"])
+        self.assertFalse(a["queue"]["alive"])
+        self.assertEqual((get()["queue_running"], get()["queue_waiting"]), (1, 2))
+        for body in [dict(op="oops"), dict(op="start", jobid="x;"), dict(op="hold", task="1234567"),
+                     dict(op="cancel", task=True), dict(op="rename", task=12, value="a\nb"),
+                     dict(op="prio", task=12, value=True), dict(op="prio", task=13, value=100),
+                     dict(op="reserve", value=[64]), dict(op="unreserve", value=[False])]:
+            self.assertErr(post(**body), 400)
+        for body in [dict(op="start"), dict(op="prio", task=13, value="top"),
+                     dict(op="reserve", value=[2]), dict(op="hold", task="14"), dict(op="cancel", task=12)]:
+            self.assertTrue(post(**body)[1]["ok"])
+        queue = get()["jobs"][0]["queue"]
+        self.assertTrue(queue["alive"])
+        self.assertEqual(queue["config"]["reserved"], [2])
+        self.assertEqual(next(t for t in queue["tasks"] if t["seq"] == 13)["position"], 1)
+        self.assertEqual((get()["queue_running"], get()["queue_waiting"]), (0, 1))
+        path = "/api/gpu/queue/log?jobid=900001&task=13"
+        self.assertIn("#13", self.req("GET", path)[1]["log"])
+        self.assertErr(self.req("GET", path + "&n=201"), 400)
+        self.srv.gpumon = None
+        self.assertErr(post(op="start"), 404)
+        self.assertErr(self.req("GET", path), 404)
+
+    def test_queue_session_link(self):
+        from types import SimpleNamespace
+        self.mgr._lock = threading.Lock()
+        self.mgr._sessions = {"a": SimpleNamespace(sid="a", lock=threading.Lock(),
+                              claude_ids=["previous", "current"], display_title=lambda: "关联会话")}
+        self.gm._jobs["900001"].queue.data["tasks"][0]["session_id"] = "previous"
+        tasks = self.req("GET", "/api/gpu")[1]["jobs"][0]["queue"]["tasks"]
+        self.assertEqual((tasks[0]["ccr_sid"], tasks[0]["ccr_title"]), ("a", "关联会话"))
+        self.assertIsNone(tasks[1]["ccr_sid"])
+
+    def test_queue_remote(self):
+        from unittest.mock import patch
+        import shlex
+        self.cfg["fake"] = False
+        def call(**kw):
+            return self.gm.queue_request(dict(jobid="900001", **kw))
+        with patch.object(G.remote, "run_remote", return_value=(0, '{"ok":true}', "")) as run:
+            name = "名字 ' $x ; echo"
+            call(op="rename", task=1, value=name)
+            argv = run.call_args.args[1]
+            self.assertEqual(shlex.split(shlex.join(argv)), argv)
+            self.assertEqual(argv[-3:], ["--", "1", name])
+            self.assertIn("--by", argv)
+            self.assertEqual(run.call_args.kwargs["timeout"], 30)
+            call(op="prio", task="1", value=-1)
+            self.assertEqual(run.call_args.args[1][-1], "=-1")
+            call(op="prio", task="1", value="-1")
+            self.assertEqual(run.call_args.args[1][-1], "-1")
+            call(op="start")
+            self.assertEqual(run.call_args.kwargs["timeout"], 90)
+            run.return_value = (0, json.dumps(dict(ok=True, log="中"*40000)), "")
+            result = self.gm.queue_request(dict(jobid="900001", task=1), logs=True)
+            self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), 65536)
+            run.return_value = (1, '{"ok":false,"msg":"任务已结束"}', "")
+            self.assertEqual(call(op="cancel", task=1)["msg"], "任务已结束")
+
     def test_routes(self):
         st, js, _, _ = self.req("GET", "/api/gpu/summary")
         self.assertEqual(st, 200)
-        self.assertEqual(set(js), {"enabled", "state", "error", "alert_min", "idle", "alerts"})
+        self.assertEqual(set(js), {"enabled", "state", "error", "alert_min", "idle", "alerts", "queue_running", "queue_waiting"})
         st, js, _, _ = self.req("GET", "/api/gpu?window=60")
         self.assertEqual(st, 200)
         self.assertEqual(len(js["jobs"]), 2)

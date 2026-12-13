@@ -11,7 +11,7 @@
 //   （sysnotify.js 的同一通道，sid = gpu-<jobid>，跟随用户的系统通知开关；点通知 → 打开 GPU 面板并滚到该作业）。程序坞角标不计入。
 // - 设置弹窗「GPU 监控」一节（gpuSettingsSection）：空闲提醒开关 + 分钟数（config.gpu_idle_alert_min，0 = 关闭，5–240）、
 //   「采集张量核等 GPM 指标」（config.gpu_gpm）。没配置服务器时不显示。
-// 只读：只发 GET /api/gpu*、用户点击时的 POST /api/gpu/mute、/api/gpu/rescan、/api/config；不碰剪贴板、不碰 claude。
+// 只发 GET /api/gpu*、用户点击时的 POST /api/gpu/queue、/api/gpu/mute、/api/gpu/rescan、/api/config；不碰剪贴板、不碰 claude。
 // 纯函数在 gpudata.js（node 单测 tests/test_gpumon_ui.py）；DOM 在回放自测页「14q」节。
 import { h, icon, spinner } from './dom.js';
 import { hasServer } from './serverui.js';
@@ -178,8 +178,10 @@ class GpuCard {
     this.thr = h('div', { class: 'gpu-thr' });
     this.procs = h('div', { class: 'gpu-procs' });
     this.foot = h('div', { class: 'gpu-foot' });
+    this.queueSlot = h('div', { class: 'gpuq-card', hidden: true });
     this.el = h('div', { class: 'gpu-card', 'data-key': key },
       h('div', { class: 'gpu-card-head' }, this.idx, this.model, this.node, h('span', { class: 'spacer' }), this.stale, this.idle),
+      this.queueSlot,
       h('div', { class: 'gpu-tiles' }, this.temp.el, this.power.el, this.mem.el),
       h('div', { class: 'gpu-metrics' }, this.metrics.map((m) => m.row)),
       h('div', { class: 'gpu-charts' }, this.spUtil.el, h('div', { class: 'gpu-charts-2' }, this.spPower.el, this.spTemp.el)),
@@ -284,10 +286,11 @@ class JobSection {
     this.mute = h('button', { class: 'icon-btn gpu-mute', type: 'button' });
     this.mute.addEventListener('click', () => mon.mute(jobid, !this.muted));
     this.st = h('div', { class: 'gpu-job-st', hidden: true });
+    this.queue = new QueueView(jobid, mon);
     this.grid = h('div', { class: 'gpu-grid' });
     this.el = h('section', { class: 'gpu-job', 'data-jobid': jobid },
       h('div', { class: 'gpu-job-head' }, this.fold, h('span', { class: 'spacer' }), this.mute),
-      this.agg, this.st, this.grid);
+      this.agg, this.st, this.queue.el, this.grid);
     this.muted = false;
   }
 
@@ -310,6 +313,7 @@ class JobSection {
     set(this.st, stt);
     this.st.className = 'gpu-job-st' + (job.state === 'error' ? ' err' : job.state === 'starting' ? ' busy' : '');
     if (job.state === 'starting' && !this.st.querySelector('.spin')) this.st.prepend(spinner());
+    this.queue.update(job.queue);
     const gpus = Array.isArray(job.gpus) ? job.gpus : [];
     const multiNode = new Set(gpus.map((g) => g.node)).size > 1;
     const alive = new Set();
@@ -319,6 +323,7 @@ class JobSection {
       let c = this.cards.get(g.key);
       if (!c) { c = new GpuCard(g.key); this.cards.set(g.key, c); }
       c.update(g, { ...ctx, multiNode, muted: this.muted });
+      this.queue.card(c, G.queueChip(job.queue, g, multiNode));
       order.push(c.el);
     }
     for (const [k, c] of this.cards) if (!alive.has(k)) { c.el.remove(); this.cards.delete(k); }
@@ -336,6 +341,7 @@ export class GpuMonitor {
    */
   constructor(opts = {}) {
     this.api = opts.api;
+    this.openSession = opts.openSession;
     this.btn = opts.button || null;
     this.host = opts.host || document.body;
     this.toast = opts.toast || (() => {});
@@ -490,6 +496,7 @@ export class GpuMonitor {
   applySummary(s) {
     if (!s || typeof s !== 'object') return;
     this.summary = { enabled: s.enabled !== false, state: s.state, error: s.error || null, alert_min: isNum(s.alert_min) ? s.alert_min : 0,
+      queue_running: s.queue_running, queue_waiting: s.queue_waiting,
       idle: isNum(s.idle) ? s.idle : 0, alerts: Array.isArray(s.alerts) ? s.alerts : [] };
     const was = this.enabled;
     this.setEnabled(this.summary.enabled);
@@ -789,4 +796,205 @@ export function gpuSettingsSection(api, { config, save, getConfig } = {}) {
   mins.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveMin(); } });
   gpm.addEventListener('change', async () => { if (save) await save({ gpu_gpm: gpm.checked }); sync(); });
   return { el, dispose() {} };
+}
+
+// 队列行在轮询时复用，保留展开状态、编辑内容、日志和取消确认。
+class QueueView {
+  constructor(jobid, mon) {
+    this.id = jobid;
+    this.mon = mon;
+    this.busy = false;
+    this.rows = new Map();
+    this.head = h('div', { class: 'gpuq-line' });
+    this.error = h('div', { class: 'gpuq-error' });
+    this.list = h('div');
+    this.summary = h('summary');
+    this.history = h('div');
+    this.recent = h('details', null, this.summary, this.history);
+    this.empty = h('div', { class: 'gpuq-sub' }, '队列为空');
+    this.el = h('div', { class: 'gpuq', hidden: true }, this.head, this.error, this.empty, this.list, this.recent);
+  }
+
+  button(text, onclick, title = text) {
+    return h('button', { type: 'button', class: 'gpuq-btn', title, onclick, disabled: this.busy }, text);
+  }
+
+  async act(op, task, value) {
+    if (this.busy) return;
+    this.busy = true;
+    const section = this.el.closest('.gpu-job');
+    const disable = flag => section.querySelectorAll('.gpuq-btn').forEach(b => { b.disabled = flag; });
+    disable(true);
+    try {
+      const r = await this.mon.api.post('/api/gpu/queue', { jobid: this.id, op, task, value });
+      if (!r.ok) throw new Error(r.msg);
+      this.mon.toast(r.msg || '操作成功', 'info');
+      this.mon.pollPanel(true);
+    } catch (e) {
+      this.mon.toast('操作失败：' + e.message, 'error');
+    } finally {
+      this.busy = false;
+      disable(false);
+    }
+  }
+
+  card(c, chip) {
+    const slot = c.queueSlot;
+    slot.hidden = !chip;
+    if (!chip) return;
+    const { label, reserved, index } = chip;
+    const key = index + '/' + reserved;
+    if (slot.dataset.key !== key) {
+      slot.dataset.key = key;
+      slot.replaceChildren(h('span', { class: 'gpuq-chip' }),
+        this.button(reserved ? '还给队列' : '保留给我',
+          () => this.act(reserved ? 'unreserve' : 'reserve', undefined, [index])));
+    }
+    slot.firstChild.textContent = label;
+  }
+
+  update(q) {
+    this.el.hidden = !q;
+    if (!q) { this.rows.clear(); return; }
+    const off = G.queueNotOpened(q);
+    const status = G.queueStatus(q);
+    const key = JSON.stringify([off, status]);
+    if (this.head.dataset.key !== key) {
+      this.head.dataset.key = key;
+      if (off) {
+        this.head.replaceChildren(h('span', { class: 'gpuq-sub' }, '这个作业没开 GPU 队列'),
+          this.button('开启队列', () => this.act('start'), '在这个作业里启动 gpuq 调度器（独立的 gpuq step）'));
+      } else {
+        this.head.replaceChildren(h('b', { title: status.tip }, 'GPU 队列 · ' + status.counts),
+          h('span', { class: 'gpuq-chip' + (!q.alive ? ' offline' : ''), title: status.tip }, status.text));
+        if (!q.alive) this.head.append(this.button('启动调度器', () => this.act('start')));
+      }
+    }
+    this.el.classList.toggle('off', off);
+    this.error.textContent = q.daemon.error || '';
+    const { active, ended } = G.queueGroups(q.tasks);
+    this.empty.hidden = !!q.tasks.length;
+    this.recent.hidden = !ended.length;
+    this.summary.textContent = '最近结束 ' + ended.length + ' 个';
+    const seen = new Set();
+    for (const [tasks, parent] of [[active, this.list], [ended, this.history]]) {
+      tasks.forEach((t, i) => {
+        seen.add(t.uid);
+        let row = this.rows.get(t.uid);
+        if (!row) {
+          row = this.row(t);
+          this.rows.set(t.uid, row);
+        }
+        row.update(t);
+        if (parent.children[i] !== row.el) parent.insertBefore(row.el, parent.children[i] || null);
+      });
+    }
+    for (const [uid, row] of this.rows) {
+      if (!seen.has(uid)) { row.el.remove(); this.rows.delete(uid); }
+    }
+  }
+
+  row(task) {
+    const seq = task.seq;
+    const run = (op, value) => this.act(op, seq, value);
+    const state = h('span', { class: 'gpuq-state' });
+    const name = h('span', { class: 'gpuq-name' });
+    const expand = h('button', { type: 'button', class: 'gpuq-expand', 'aria-expanded': 'false' }, '展开');
+    const note = h('div', { class: 'gpuq-sub' });
+    const meta = h('span', { class: 'gpuq-sub' });
+    const reason = h('div', { class: 'gpuq-sub' });
+    const priority = h('b', { class: 'mono' });
+    const actions = h('div', { class: 'gpuq-line' });
+    const log = h('pre', { hidden: true, class: 'mono' });
+    const load = this.button('最近输出', async () => {
+      if (load.dataset.loading) return;
+      load.dataset.loading = '1';
+      load.disabled = true;
+      try {
+        const query = new URLSearchParams({ jobid: this.id, task: seq, n: 40 });
+        const r = await this.mon.api.get('/api/gpu/queue/log?' + query);
+        if (!r.ok) throw new Error(r.msg);
+        log.textContent = r.log || '暂无输出';
+        log.hidden = false;
+        log.scrollTop = log.scrollHeight;
+      } catch (e) {
+        this.mon.toast('读取输出失败：' + e.message, 'error');
+      } finally {
+        delete load.dataset.loading;
+        load.disabled = this.busy;
+      }
+    });
+    const edit = h('div', { class: 'gpuq-line' });
+    const details = h('div', { class: 'gpuq-detail', hidden: true },
+      h('div', { class: 'mono' }, task.cmd), '目录 ' + task.cwd,
+      h('div', null, '提交于 ' + new Date(task.submitted_at * 1000).toLocaleString('zh-CN')),
+      h('div', { class: 'mono' }, '标识 ' + task.uid), edit, load, log);
+    const el = h('div', { class: 'gpuq-row' },
+      h('div', { class: 'gpuq-line' }, state, '#' + seq, name, expand), note,
+      h('div', { class: 'gpuq-line' }, priority, meta, actions), reason, details);
+    el.addEventListener('click', e => {
+      if (details.contains(e.target) || (e.target.closest('button') && e.target !== expand)) return;
+      details.hidden = !details.hidden;
+      expand.textContent = details.hidden ? '展开' : '收起';
+      expand.setAttribute('aria-expanded', String(!details.hidden));
+    });
+    let lastState, lastName;
+    const update = t => {
+      const nameKey = JSON.stringify([t.name, t.ccr_sid, t.ccr_title]);
+      if (lastName !== nameKey) {
+        lastName = nameKey;
+        name.replaceChildren(t.ccr_sid && this.mon.openSession
+          ? h('button', { type: 'button', title: t.ccr_title || '打开会话',
+            onclick: () => this.mon.openSession(t.ccr_sid) }, t.name) : t.name);
+      }
+      note.textContent = t.note || '';
+      priority.textContent = 'P' + t.priority;
+      meta.textContent = t.gpus + ' 卡' + (t.assigned.length ? ' · GPU ' + t.assigned.join(',') : '') + ' · ' + G.queueTime(t);
+      reason.textContent = t.reason || '';
+      reason.classList.toggle('reserve', !!t.reserving);
+      if (lastState === t.state) return;
+      lastState = t.state;
+      state.dataset.state = t.state;
+      state.textContent = { running: '运行中', waiting: '等待', held: '暂缓', done: '完成',
+        failed: '失败', lost: '丢失', cancelled: '已取消' }[t.state];
+      actions.replaceChildren();
+      edit.replaceChildren();
+      if (!['waiting', 'held', 'running'].includes(t.state)) return;
+      if (t.state !== 'running') {
+        const held = t.state === 'held';
+        actions.append(this.button('▲', () => run('prio', '+1'), '上调优先级'),
+          this.button('▼', () => run('prio', '-1'), '下调优先级'),
+          this.button('置顶', () => run('prio', 'top')),
+          this.button(held ? '恢复' : '暂缓', () => run(held ? 'release' : 'hold')));
+      }
+      let timer;
+      const cancel = this.button('取消', () => {
+        if (timer) {
+          clearTimeout(timer);
+          reset();
+          run('cancel');
+        } else {
+          cancel.textContent = '确认取消';
+          cancel.classList.add('armed');
+          timer = setTimeout(reset, 4000);
+        }
+      });
+      function reset() {
+        timer = null;
+        cancel.textContent = '取消';
+        cancel.classList.remove('armed');
+      }
+      actions.append(cancel);
+      const input = h('input', { class: 'input', 'aria-label': '新名字', maxlength: '60', placeholder: '新名字' });
+      edit.append(input, this.button('改名', () => run('rename', input.value)));
+      if (t.state !== 'running') {
+        const p = h('input', { class: 'input', type: 'number', 'aria-label': '优先级', min: -99, max: 99, placeholder: '优先级' });
+        edit.append(p, this.button('设优先级', () => {
+          if (!p.value || !p.checkValidity()) return this.mon.toast('请输入 −99 到 99 的整数', 'error');
+          run('prio', Number(p.value));
+        }));
+      }
+    };
+    return { el, update };
+  }
 }

@@ -1037,6 +1037,15 @@ details.ctx-sec { display: block; }
 .dlg-opt-label { font-weight: 560; font-size: 13.5px; }
 .dlg-opt-desc { color: var(--text-3); font-size: 12.5px; white-space: pre-wrap; }
 .dlg-free { margin-top: 8px; }
+/* 提问框（CLI 2.1.346）：多选题勾选框、多题标签、Submit 页的答案、Next / Submit */
+.dlg-check { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; margin-right: 7px; vertical-align: -2px; border: 1.5px solid var(--border-strong); border-radius: 4px; font-size: 11px; line-height: 1; color: #fff; }
+.dlg-opt.checked .dlg-check { background: var(--accent); border-color: var(--accent); }
+.dlg-tabs { flex-wrap: wrap; }
+.dlg-tabs .chip.done { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.dlg-review { margin-top: 10px; display: flex; flex-direction: column; gap: 3px; }
+.dlg-review > .dlg-question { margin-top: 0; }
+.dlg-review-row { font-size: 13px; white-space: pre-wrap; }
+.dlg-multi-hint { margin-top: 6px; }
 .dlg-free textarea { width: 100%; height: auto; min-height: 56px; padding: 8px 10px; resize: vertical; line-height: 1.5; }
 .dlg-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-3); }
 .dlg-status .card-error { margin-top: 0; }
@@ -2463,3 +2472,38 @@ button.cx-rv-head:hover .cx-rv-text { text-decoration: underline; text-decoratio
 .cx-done-head .ic { width: 14px; height: 14px; }
 .cx-done-md { font-size: 13.5px; line-height: 1.62; }
 .cx-done-files { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 6px; font-size: 12px; }
+
+/* §16.10 作业内 GPU 队列 */
+.gpu-job.folded .gpuq, .gpuq[hidden], .gpuq [hidden], .gpuq-card[hidden], .gpuq-sub:empty { display: none; }
+.gpuq.off > :not(.gpuq-line) { display: none; }
+.gpuq { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-elev); color: var(--text); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.gpuq-line, .gpuq-card { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; min-width: 0; }
+.gpuq-card { font-size: 12px; margin: 6px 0; justify-content: space-between; }
+.gpuq-row, .gpuq summary { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px; cursor: pointer; }
+.gpuq-row > .gpuq-line + .gpuq-line, .gpuq-row > .gpuq-sub + .gpuq-line { margin-top: 4px; }
+.gpuq-row .gpuq-line .gpuq-line { margin-left: auto; }
+.gpuq-chip { padding: 2px 7px; background: var(--bg-active); border-radius: 8px; overflow-wrap: anywhere; }
+.gpuq-name { flex: 1 1 80px; font-size: 13px; font-weight: 600; min-width: 0; }
+.gpuq-name button, .gpuq-expand { border: none; background: none; padding: 2px; text-align: left;
+  color: var(--accent); font: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.gpuq-state::before { display: inline-block; content: ""; width: 6px; height: 6px; margin-right: 4px; border-radius: 50%; background: var(--text-3); }
+.gpuq-state[data-state="running"]::before, .gpuq-state[data-state="done"]::before { background: var(--ok); }
+.gpuq-state[data-state="waiting"]::before { background: var(--accent); }
+.gpuq-state[data-state="failed"]::before, .gpuq-state[data-state="lost"]::before { background: var(--err); }
+.gpuq-btn { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--border);
+  border-radius: 6px; padding: 2px 7px; min-height: 26px; cursor: pointer; }
+.gpuq-btn:hover { background: var(--bg-hover); }
+.gpuq-btn:disabled { opacity: .55; cursor: wait; }
+.gpuq-error, .gpuq-chip.offline, .gpuq-btn.armed { color: var(--err); }
+.gpuq-btn.armed { border-color: currentColor; }
+.gpuq-sub, .gpuq-expand, .gpuq summary, .gpuq-detail { color: var(--text-2); }
+.gpuq-sub.reserve { color: var(--warn); }
+.gpuq-detail { margin-top: 5px; padding: 8px; background: var(--bg); cursor: auto; border-radius: 6px; }
+.gpuq-detail .gpuq-line { margin: 6px 0; }
+.gpuq-detail .input { flex: 1 1 90px; width: 90px; min-width: 0; }
+.gpuq-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16em; overflow: auto; }
+@media (pointer: coarse) {
+  .gpuq-btn, .gpuq-expand, .gpuq-name button, .gpuq summary { min-height: 38px; min-width: 38px; }
+  .gpuq-detail .input { font-size: 16px; }
+}

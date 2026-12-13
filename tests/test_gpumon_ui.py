@@ -306,5 +306,43 @@ console.log(JSON.stringify({ opened, sess, off, on, bad, posts: msgs.filter((x) 
                                          "body": "作业 1：GPU 0 已空闲 20 分钟", "current": False}])
 
 
+
+@unittest.skipUnless(shutil.which("node"), "需要 node")
+class QueueUI(unittest.TestCase):
+    def test_groups(self):
+        out = run_js("""
+const ts = ['done','held','waiting','running','failed','waiting'].map((state,i) =>
+  ({seq:i,state,position:6-i,ended_at:i}));
+const {active, ended} = m.queueGroups(ts);
+console.log(JSON.stringify([active.map(t=>t.seq), ended.map(t=>t.seq), ts[0].seq,
+ m.queueTime({started_at:123, ran:3661,rc:0}),m.queueTime({waited:61})]));
+""")
+        self.assertEqual(out, [[3, 5, 2, 1], [4, 0], 0, "已运行 1:01:01 · 退出码 0", "已等 0:01:01"])
+
+    def test_cards(self):
+        out = run_js("""
+const q={tasks:[{seq:2,name:'训练',state:'running'}],alive:true,daemon:{stopping:true},
+ config:{reserved:[1]},gpus:[{index:0,state:'free',usable_in_s:45},{index:1,state:'task',task:2},
+ {index:2,state:'busy'},{index:3,state:'reserved'}]};
+console.log(JSON.stringify([q.gpus.map(g=>m.queueChip(q,g)),m.queueChip(q,{index:0},true),
+ m.queueStatus(q),m.buttonTitle({queue_running:1,queue_waiting:2,idle:3}),m.queueChip(null,{})]));
+""")
+        self.assertEqual([c["label"] for c in out[0]], ["空闲 · 45 秒后可用", "#2 训练 · 已保留", "外部占用", "保留"])
+        self.assertTrue(out[0][1]["reserved"])
+        self.assertIsNone(out[1])
+        self.assertEqual(out[2]["text"], "正在停止")
+        self.assertIn("队列：运行 1 · 等待 2", out[3])
+        self.assertIsNone(out[4])
+
+    def test_not_opened(self):
+        out = run_js("""
+const base = {alive:false, daemon:{}, config:{}, gpus:[], tasks:[]};
+console.log(JSON.stringify([m.queueNotOpened(base), m.queueNotOpened({...base, updated_at: 5}),
+ m.queueNotOpened({...base, tasks:[{seq:1,state:'waiting'}]}), m.queueNotOpened({...base, alive:true}),
+ m.queueNotOpened(null)]));
+""")
+        self.assertEqual(out, [True, False, False, False, False])
+
+
 if __name__ == "__main__":
     unittest.main()

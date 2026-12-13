@@ -118,6 +118,45 @@ class SimTUI:
                 lines += [RULE, ("❯ " if self.sel == 3 else "  ") + "4. Chat about this", "",
                           "Enter to select · ↑/↓ to navigate · Esc to cancel"]
                 return "\n".join(lines)
+            if v == "ask2":   # CLI 2.1.346 的提问框（一个单选题）
+                lines = self._body(8) + [RULE, "  Ask · 颜色偏好", "", "  你更喜欢红色还是蓝色？"]
+                opts = [("红色", "选择红色"), ("蓝色", "选择蓝色"), (getattr(self, "typed", "") or "Type something else", None)]
+                for i, (lab, desc) in enumerate(opts):
+                    lines.append(("  ❯ " if self.sel == i else "    ") + "%d. %s" % (i + 1, lab))
+                    if desc:
+                        lines.append("       " + desc)
+                lines += ["", "  ↑/↓ to navigate · enter to select · esc to cancel"]
+                return "\n".join(lines)
+            if v == "askm":   # CLI 2.1.346 的多题提问框：多选题（Next）→ 单选题 → Submit 页
+                a = self.askm
+                tabs = [("水果", bool(a["checked"])), ("宠物", a["pet"] is not None)]
+                lines = self._body(4) + [RULE, "  Ask  " + "   ".join(t + (" ✔" if done else "") for t, done in tabs)
+                                         + "   Submit", ""]
+                if a["tab"] == 0:
+                    lines.append("  你喜欢哪些水果？（可多选）")
+                    labs = [("苹果", "喜欢苹果"), ("香蕉", "喜欢香蕉"), ("橙子", "喜欢橙子"),
+                            (a["typed0"] or "Type something else", None)]
+                    for i, (lab, desc) in enumerate(labs):
+                        box = "[✔]" if i in a["checked"] else "[ ]"
+                        lines.append(("  ❯ " if self.sel == i else "    ") + "%d. %s %s" % (i + 1, box, lab))
+                        if desc:
+                            lines.append("           " + desc)
+                    lines.append("  ❯    Next" if self.sel == 4 else "       Next")
+                    lines += ["", "  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"]
+                elif a["tab"] == 1:
+                    lines.append("  你更喜欢猫还是狗？")
+                    labs = [("猫", "我更喜欢猫"), ("狗", "我更喜欢狗"), (a["typed1"] or "Type something else", None)]
+                    for i, (lab, desc) in enumerate(labs):
+                        lines.append(("  ❯ " if self.sel == i else "    ") + "%d. %s" % (i + 1, lab))
+                        if desc:
+                            lines.append("       " + desc)
+                    lines += ["", "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"]
+                else:
+                    lines += ["  水果:  " + ", ".join(self.askm_fruits()), "  宠物:  " + (a["pet"] or ""), ""]
+                    for i, lab in enumerate(["Submit answers", "Cancel"]):
+                        lines.append(("  ❯ " if self.sel == i else "    ") + "%d. %s" % (i + 1, lab))
+                    lines += ["", "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"]
+                return "\n".join(lines)
             if v == "model":
                 lines = self._body(4) + [TOP, "  Select model",
                                          "  Your pick is the default for new sessions. For other models, use --model."]
@@ -191,6 +230,13 @@ class SimTUI:
         if t == "/ask":
             self.view, self.sel = "ask", 0
             return
+        if t == "/ask2":
+            self.view, self.sel, self.typed = "ask2", 0, ""
+            return
+        if t == "/askm":
+            self.view, self.sel = "askm", 0
+            self.askm = {"tab": 0, "checked": set(), "typed0": "", "typed1": "", "pet": None}
+            return
         if t == "/busy":
             self.busy = True
             return
@@ -202,8 +248,13 @@ class SimTUI:
         with self.lock:
             if self.dead:
                 raise RuntimeError("pane dead")
-            if self.view == "ask" and self.sel == 2:
+            if self.view in ("ask", "ask2") and self.sel == 2:
                 self.typed = text
+            elif self.view == "askm" and self.askm["tab"] == 0 and self.sel == 3:
+                self.askm["typed0"] += text
+                self.askm["checked"].add(3)   # 真机：在多选题的自由输入项里打字 = 自动勾上
+            elif self.view == "askm" and self.askm["tab"] == 1 and self.sel == 2:
+                self.askm["typed1"] += text
             elif self.view in ("idle",):
                 self.input += text
             if self.on_paste is not None:
@@ -251,6 +302,41 @@ class SimTUI:
                 elif k in "1234":
                     self.view = "idle"
                     self._say("  ⎿  chose %s" % k)
+            elif v == "ask2":
+                if k in ("Down", "Up"):
+                    self.sel = max(0, min(2, self.sel + (1 if k == "Down" else -1)))
+                elif k == "Enter" and (self.sel < 2 or self.typed):
+                    self.view = "idle"
+                    self._say("● 回答：%s" % (["红色", "蓝色"][self.sel] if self.sel < 2 else self.typed))
+                elif k == "Escape":
+                    self.view = "idle"
+                    self._say("● Declined")
+            elif v == "askm":
+                a = self.askm
+                n = [5, 3, 2][a["tab"]]
+                if k in ("Down", "Up"):
+                    self.sel = max(0, min(n - 1, self.sel + (1 if k == "Down" else -1)))
+                elif k in ("Left", "Right") and not (a["tab"] == 0 and self.sel == 3) \
+                        and not (a["tab"] == 1 and self.sel == 2):
+                    a["tab"] = max(0, min(2, a["tab"] + (1 if k == "Right" else -1)))
+                    self.sel = 0
+                elif k in ("Enter", "Space") and a["tab"] == 0 and self.sel < 3:
+                    a["checked"] ^= {self.sel}
+                elif k == "Enter" and a["tab"] == 0 and self.sel == 3:
+                    if a["typed0"]:
+                        self.sel = 4   # 真机：自由输入项 Enter = 确认，光标移到 Next
+                elif k == "Enter" and a["tab"] == 0 and self.sel == 4:
+                    a["tab"], self.sel = 1, 0
+                elif k == "Enter" and a["tab"] == 1 and (self.sel < 2 or a["typed1"]):
+                    a["pet"] = ["猫", "狗"][self.sel] if self.sel < 2 else a["typed1"]
+                    a["tab"], self.sel = 2, 0
+                elif k == "Enter" and a["tab"] == 2:
+                    self.view = "idle"
+                    self._say("● 回答：%s / %s" % (", ".join(self.askm_fruits()), a["pet"]) if self.sel == 0
+                              else "● Declined")
+                elif k == "Escape":
+                    self.view = "idle"
+                    self._say("● Declined")
             elif v == "model":
                 n = len(self.MODELS)
                 if k == "Down":
@@ -309,8 +395,12 @@ class SimTUI:
                 elif k == "Enter":
                     self._submit(self.input)
 
+    def askm_fruits(self):
+        a = self.askm
+        return [x for i, x in enumerate(["苹果", "香蕉", "橙子", a["typed0"]]) if i in a["checked"]]
+
     def status(self):
-        if self.view in ("perm", "ask", "trust"):
+        if self.view in ("perm", "ask", "ask2", "askm", "trust"):
             return "waiting"
         return "busy" if self.busy else "idle"
 
@@ -809,6 +899,55 @@ class TestDialogs(Base):
         self.assertEqual(self.rem.keys_sent(sid), ["Down", "Down", "Enter"])
         self.assertEqual(self.rem.ops("paste")[-1], {"sid": sid, "text": "绿色", "enter": False})
         self.assertIn("● 用户选择了 3 绿色", self.tui(sid).content)
+
+    def test_question_free_text_2_1_346(self):
+        """CLI 2.1.346 的提问框（"Ask · 标题"、"Type something else"）：以前认不出是提问框 → 卡片没有输入框。"""
+        m = self.mgr()
+        sid = self.start(m)
+        m.send_message(sid, "/ask2")
+        self.assertTrue(wait_until(lambda: m.get_meta(sid)["dialog_kind"] == "question"))
+        d = m.get_screen(sid)["state"]["dialog"]
+        self.assertEqual((d["title"], d["question"]), ("颜色偏好", "你更喜欢红色还是蓝色？"))
+        self.assertEqual([o.get("free_text") for o in d["options"]], [False, False, True])
+        m.choose(sid, 2, text="绿色", expect=S.dialog_fingerprint(d))
+        self.assertEqual(self.rem.keys_sent(sid), ["Down", "Down", "Enter"])
+        self.assertEqual(self.rem.ops("paste")[-1], {"sid": sid, "text": "绿色", "enter": False})
+        self.assertIn("● 回答：绿色", self.tui(sid).content)
+
+    def test_question_tabs_multi_2_1_346(self):
+        """多题提问框：多选题点一项 = 勾选（Enter），自由输入 = 勾上并移到 Next，Next → 下一题 → Submit 页 → 提交。"""
+        m = self.mgr()
+        sid = self.start(m)
+        m.send_message(sid, "/askm")
+        self.assertTrue(wait_until(lambda: m.get_meta(sid)["dialog_kind"] == "question"))
+        d0 = m.get_screen(sid)["state"]["dialog"]
+        self.assertEqual(d0["tabs"], [{"label": "水果", "done": False}, {"label": "宠物", "done": False}])
+        self.assertTrue(d0["multi"])
+        self.assertEqual([o["label"] for o in d0["options"]], ["苹果", "香蕉", "橙子", "Type something else", "Next"])
+        self.assertEqual(d0["options"][4]["action"], "next")
+        fp0 = S.dialog_fingerprint(d0)
+        t0 = time.monotonic()
+        r = m.choose(sid, 1, expect=fp0)
+        self.assertLess(time.monotonic() - t0, 0.9)   # 勾选变化就算终端有响应，不用等满 step_timeout
+        self.assertTrue(r["state"]["dialog"]["options"][1]["checked"])
+        self.assertEqual(r["state"]["dialog"]["tabs"][0], {"label": "水果", "done": True})
+        # 卡片还是勾选之前渲染的：标签多了 ✔、选项多了勾，仍是同一个提问框
+        m.choose(sid, 3, text="芒果", expect=fp0)
+        d = m.get_screen(sid)["state"]["dialog"]
+        self.assertEqual(tui_parse.selected_index(d), 4)   # 光标到了 Next
+        self.assertEqual([o.get("checked") for o in d["options"][:4]], [False, True, False, True])
+        self.assertEqual(S._notify_sig(d), S._notify_sig(d0))
+        m.choose(sid, 4, expect=S.dialog_fingerprint(d))
+        d = m.get_screen(sid)["state"]["dialog"]
+        self.assertEqual(d["question"], "你更喜欢猫还是狗？")
+        self.assertEqual(S._notify_sig(d), S._notify_sig(d0))   # 换到下一题不算新的"需要操作"
+        m.choose(sid, 0, expect=S.dialog_fingerprint(d))
+        d = m.get_screen(sid)["state"]["dialog"]
+        self.assertEqual(d["review"], ["水果: 香蕉, 芒果", "宠物: 猫"])
+        self.assertEqual([o["label"] for o in d["options"]], ["Submit answers", "Cancel"])
+        m.choose(sid, 0, expect=S.dialog_fingerprint(d))
+        self.assertIn("● 回答：香蕉, 芒果 / 猫", self.tui(sid).content)
+        self.assertEqual(self.rem.keys_sent(sid), ["Down", "Enter", "Down", "Down", "Enter", "Enter", "Enter", "Enter"])
 
     def test_cancel_dialog(self):
         m = self.mgr()

@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import collections
+import copy
+import re
 import json
 import logging
 import math
@@ -276,9 +278,10 @@ class _Card:
 
 
 class _Job:
-    __slots__ = ("jobid", "name", "nodes", "nnodes", "ngpus", "elapsed", "left", "state", "error", "started_at")
+    __slots__ = ("jobid", "name", "nodes", "nnodes", "queue", "ngpus", "elapsed", "left", "state", "error", "started_at")
 
     def __init__(self, info: dict):
+        self.queue = QueueState()
         self.jobid = info["jobid"]
         self.state = "starting"
         self.error = None
@@ -430,6 +433,7 @@ class GpuMonitor:
         self._noise = 0
         self._last_view = -1e18
         # 数据
+        self._gpuq = None
         self._jobs: Dict[str, _Job] = {}
         self._cards: Dict[str, _Card] = {}
         self._alerts: list = []
@@ -743,7 +747,14 @@ class GpuMonitor:
     def _handle(self, msg: dict, now: float) -> None:
         g = msg.get("g")
         with self._lock:
-            if g == "hello":
+            if g == "q":
+                job = self._jobs.get(str(msg.get("j")))
+                if job:
+                    job.queue.receive(msg.get("state"), now)
+            elif g == "hello":
+                self._gpuq = msg.get("gpuq")
+                for job in self._jobs.values():
+                    job.queue = QueueState()
                 self._state, self._error = "running", None
                 self._fails = 0
             elif g == "jobs":
@@ -787,6 +798,8 @@ class GpuMonitor:
                 self._jobs[jid].update(info)
             else:
                 self._jobs[jid] = _Job(info)
+            if self._fake and jid == "900001" and not isinstance(self._jobs[jid].queue, DemoQueue):
+                self._jobs[jid].queue = DemoQueue(now)
         for c in self._cards.values():
             c.job_name = self._jobs[c.jobid].name
         self.mutes.seen(set(cur))
@@ -894,7 +907,9 @@ class GpuMonitor:
             muted = self.mutes.ids()
             idle = sum(1 for c in self._cards.values()
                        if c.idle_since is not None and now - c.idle_since >= amin * 60 and c.jobid not in muted)
-        return {"enabled": enabled, "state": state, "error": self._error if enabled else None,
+        counts = [job.queue.counts() for job in self._jobs.values()]
+        return {"queue_running": sum(c[0] for c in counts), "queue_waiting": sum(c[1] for c in counts),
+                "enabled": enabled, "state": state, "error": self._error if enabled else None,
                 "alert_min": amin, "idle": idle, "alerts": [dict(a, gpus=list(a["gpus"])) for a in self._alerts]}
 
     def snapshot(self, window=None, since=None) -> dict:
@@ -920,11 +935,48 @@ class GpuMonitor:
                 cards = sorted((c for c in self._cards.values() if c.jobid == job.jobid),
                                key=lambda c: (c.node, c.index))
                 jobs.append({"jobid": job.jobid, "name": job.name, "nodes": job.nodes, "ngpus": job.ngpus,
+                             "queue": job.queue.view(self._gpuq, now),
                              "elapsed": job.elapsed, "left": job.left, "muted": job.jobid in muted,
                              "state": job.state, "error": job.error, "started_at": job.started_at,
                              "gpus": [c.view(s, now - w, gpm) for c in cards]})
         out.update({"interval": INTERVAL, "gpm": gpm, "now": now, "jobs": jobs})
         return out
+
+    def queue_request(self, body, *, logs=False):
+        jid, args = queue_args(body, logs)
+        cfg = self._cfg()
+        if cfg.get("fake"):
+            with self._lock:
+                job = self._jobs.get(jid)
+                if job and isinstance(job.queue, DemoQueue):
+                    return job.queue.action(body, logs, self._clock())
+            return dict(ok=False, msg="该作业没有队列")
+        if not self.enabled_in(cfg):
+            return dict(ok=False, msg="未配置服务器")
+        # 只有固定脚本做 HOME 展开，参数由 run_remote 分别引用后交给 "$@"。
+        argv = ["bash", "-c", 'exec "$HOME/.gpuq/bin/gpuq" "$@"', "gpuq", *args]
+        try:
+            rc, out, err = remote.run_remote(cfg, argv, timeout=90 if args[0] == "start" else 30)
+            result = json.loads(out.strip().splitlines()[-1])
+            if not isinstance(result, dict):
+                raise ValueError()
+        except (ValueError, IndexError, OSError, subprocess.SubprocessError):
+            return dict(ok=False, msg="队列命令执行失败，请检查连接和 gpuq 安装")
+        if rc or result.get("ok") is not True:
+            return dict(ok=False, msg=str(result.get("msg") or "队列操作失败")[:512])
+        if logs:
+            # 按 JSON 转义后的 UTF-8 大小截取末尾，给响应外壳留出空间。
+            raw = str(result.get("log") or "")[-65536:]
+            lo, hi = 0, len(raw)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if len(json.dumps(raw[mid:], ensure_ascii=False).encode("utf-8")) > 65500:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            return dict(ok=True, log=raw[lo:])
+        self._send({"op": "queue", "j": jid})
+        return dict(ok=True, msg=str(result.get("msg") or "操作成功")[:512])
 
     def mute(self, jobid, muted) -> dict:
         jid = remote.validate_jobid(jobid if isinstance(jobid, str) else str(jobid))
@@ -948,4 +1000,177 @@ class GpuMonitor:
 
 def disabled_summary() -> dict:
     """没有 GpuMonitor 实例时（测试桩）：接口照常返回，enabled=False。"""
-    return {"enabled": False, "state": "off", "error": None, "alert_min": 0, "idle": 0, "alerts": []}
+    return {"enabled": False, "queue_running": 0, "queue_waiting": 0, "state": "off", "error": None, "alert_min": 0, "idle": 0, "alerts": []}
+
+
+# §16.10 队列控制只从 HTTP 显式请求进入。run_remote 已经在 bash -lc 下逐参数引用。
+def queue_args(body, logs=False):
+    if not isinstance(body, dict):
+        raise ValueError("参数必须是对象")
+    jid = remote.validate_jobid(body.get("jobid"))
+    op = "logs" if logs else body.get("op")
+    task, value = body.get("task"), body.get("value")
+    fields = {"jobid"} if logs else {"jobid", "op"}
+    args = [op, "--job", jid, "--by", "user", "--json"]
+    if op in ("reserve", "unreserve"):
+        fields.add("value")
+        if not isinstance(value, list) or not value or len(value) > 64 or not all(
+                type(i) is int and 0 <= i <= 63 for i in value):
+            raise ValueError("请指定 0–63 的卡号列表")
+        args = ["pool", *args[1:], "--" + op, ",".join(map(str, value))]
+    elif op != "start":
+        if op not in ("prio", "hold", "release", "cancel", "rename") and not logs:
+            raise ValueError("未知的队列操作")
+        fields.add("task")
+        if type(task) not in (int, str) or not re.fullmatch("[0-9]{1,6}", str(task)):
+            raise ValueError("任务编号必须是 1–6 位数字")
+        if logs:
+            fields.add("n")
+            n = str(body.get("n", 40))
+            if not re.fullmatch("[0-9]{1,3}", n) or not 1 <= int(n) <= 200:
+                raise ValueError("行数应为 1–200")
+            args.extend([str(task), "-n", n])
+        elif op == "prio":
+            fields.add("value")
+            if type(value) is int and -99 <= value <= 99:
+                value = "=" + str(value)
+            elif value not in ("top", "+1", "-1"):
+                raise ValueError("优先级无效")
+            args.extend([str(task), value])
+        elif op == "rename":
+            fields.add("value")
+            if not isinstance(value, str) or not value.strip() or len(value) > 60 or not value.isprintable():
+                raise ValueError("名字应为 1–60 个可打印字符")
+            args.extend(["--", str(task), value])
+        else:
+            args.append(str(task))
+    if set(body) - fields:
+        raise ValueError("队列参数多余")
+    return jid, args
+
+
+class QueueState:
+    def __init__(self):
+        self.data = {}
+        self.heartbeat = self.changed = None
+
+    def receive(self, data, now):
+        self.data = data or {}
+        hb = _num((self.data.get("daemon") or {}).get("heartbeat"))
+        if hb is None or self.heartbeat is None:
+            self.changed = None
+        elif hb != self.heartbeat:
+            self.changed = now
+        self.heartbeat = hb
+
+    def counts(self):
+        tasks = self.data.get("tasks", [])
+        return [self.data.get("queue_" + k) if type(self.data.get("queue_" + k)) is int
+                else sum(t.get("state") == k for t in tasks) for k in ("running", "waiting")]
+
+    def view(self, installed, now):
+        if not installed and not self.data:
+            return None
+        alive = (now - self.changed < 30 if self.changed is not None else
+                 self.heartbeat is not None and abs(now - self.heartbeat) < 60)
+        data = copy.deepcopy(self.data)
+        end = _num(data.get("updated_at")) or 0
+        for t in data.get("tasks", []):
+            finish = _num(t.get("ended_at")) or end
+            start = _num(t.get("started_at"))
+            t.update(ccr_sid=None, ccr_title=None,
+                     waited=max(0, (start or finish) - (_num(t.get("submitted_at")) or finish)),
+                     ran=max(0, finish - start) if start is not None else 0)
+        return dict(installed=bool(installed or data), alive=alive, daemon=data.get("daemon") or {},
+                    config=data.get("config") or {}, gpus=data.get("gpus", []), tasks=data.get("tasks", []),
+                    updated_at=end, queue_running=self.counts()[0], queue_waiting=self.counts()[1])
+
+
+class DemoQueue(QueueState):
+    def __init__(self, now):
+        super().__init__()
+        self.started = None
+        self.free_at = now + 45
+        tasks = []
+        for seq, name, status, n, priority in [
+                (12, "修复训练 · 第三轮", "running", 2, 0), (14, "大模型评测", "waiting", 4, 5),
+                (13, "线性探针", "waiting", 1, 0), (15, "特征提取", "held", 1, 2),
+                (11, "整理样本", "done", 1, 0), (10, "参数检查", "failed", 1, 0)]:
+            tasks.append(dict(seq=seq, name=name, note="演示任务", state=status, gpus=n, priority=priority,
+                              uid="demo-%d" % seq, by="user", session_id=None, position=None,
+                              cmd="python train.py --seed %d" % seq, cwd="/home/u/demo",
+                              submitted_at=now - (2400 if seq == 14 else 900),
+                              started_at=now - 800 if status in ("running", "done", "failed") else None,
+                              ended_at=now - 200 if seq < 12 else None, rc={10: 1, 11: 0}.get(seq),
+                              reason="", reserving=False, assigned=[0, 1] if seq == 12 else []))
+        self.data = dict(tasks=tasks, config=dict(reserved=[], free_grace_s=60, reserve_after_min=30,
+                                                 busy_mem_mib=1024, threads_per_gpu="auto"))
+
+    def view(self, installed, now):
+        d = self.data
+        d.update(updated_at=now, daemon=dict(host="node01", started_at=self.started,
+                                           heartbeat=now if self.started is not None else None,
+                                           stopping=False, error=None))
+        self.heartbeat = d["daemon"]["heartbeat"]
+        reserved = d["config"]["reserved"]
+        owners = {i: t["seq"] for t in d["tasks"] if t["state"] == "running" for i in t["assigned"]}
+        d["gpus"] = []
+        for i in range(4):
+            state = ("task" if i in owners else "reserved" if i in reserved else "busy" if i == 3 else "free")
+            delay = max(0, math.ceil(self.free_at - now)) if i == 2 else 0
+            d["gpus"].append(dict(index=i, state=state, task=owners.get(i), usable_in_s=delay,
+                                  usable=state == "free" and not delay))
+        blocker = None
+        usable = sum(g["usable"] for g in d["gpus"])
+        pending = sorted((t for t in d["tasks"] if t["state"] == "waiting"),
+                         key=lambda t: (-t["priority"], t["seq"]))
+        for pos, t in enumerate(pending, 1):
+            t.update(position=pos, reserving=False, reason="")
+            if blocker:
+                t["reason"] = f"被 #{blocker} 的保留挡住"
+            elif t["gpus"] > 4 - len(reserved):
+                t["reason"] = f"需要 {t['gpus']} 张卡，队列能用的一共 {4-len(reserved)} 张"
+            elif t["gpus"] > usable and now - t["submitted_at"] >= 1800:
+                blocker = t["seq"]
+                t.update(reserving=True, reason="为它保留空卡中（较低优先级不再插空）")
+            elif t["gpus"] > usable:
+                t["reason"] = f"等 {t['gpus']} 张空卡（现在能用 {usable} 张）"
+        return super().view(True, now)
+
+    def action(self, body, logs, now):
+        op = body.get("op")
+        value = body.get("value")
+        if op == "start":
+            self.started = now
+        elif op in ("reserve", "unreserve"):
+            if max(value) >= 4:
+                return dict(ok=False, msg="卡号超出范围")
+            cfg = self.data["config"]
+            s = set(cfg["reserved"])
+            cfg["reserved"] = sorted(s.union(value) if op == "reserve" else s.difference(value))
+        else:
+            tasks = self.data["tasks"]
+            t = next((t for t in tasks if t["seq"] == int(body["task"])), None)
+            if not t:
+                return dict(ok=False, msg="任务不存在")
+            if logs:
+                return dict(ok=True, log="任务 #%d · %s\n" % (t["seq"], t["name"]))
+            if (t["state"] not in ("running", "waiting", "held") or
+                    op == "hold" and t["state"] != "waiting" or op == "release" and t["state"] != "held"):
+                return dict(ok=False, msg="任务状态不允许")
+            if op == "prio":
+                if value == "top":
+                    value = max((x["priority"] for x in tasks if x["state"] == "waiting"), default=0) + 1
+                elif isinstance(value, str):
+                    value = t["priority"] + int(value)
+                    if not -99 <= value <= 99:
+                        return dict(ok=False, msg="优先级超出范围")
+                t["priority"] = value
+            elif op == "rename":
+                t["name"] = value
+            else:
+                t.update(state={"hold": "held", "release": "waiting", "cancel": "cancelled"}[op],
+                         position=None, reason="", reserving=False)
+                if op == "cancel":
+                    t["ended_at"] = now
+        return dict(ok=True, msg="操作成功")

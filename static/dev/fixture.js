@@ -4,7 +4,7 @@
 import { h, icon } from '/static/dom.js';
 import {
   createState, ensureSession, applyEnvelope, mountSession, flushNow, forgetSession, createsSession, currentDialog, draftVisible, setModelList, revealItem, refreshTail,
-  applyHistory,
+  applyHistory, fmtCountdown, autoDenyText,
 } from '/static/render.js';
 import { openModelModal, openEffortModal, TermPanel, modeText, effortLockText, appliedToast, resultText, effortSaveBlocked } from '/static/tui.js';
 import { loadToken, TOKEN_HEADER } from '/static/api.js';
@@ -711,6 +711,8 @@ async function autoTest() {
   await timelineChecks();
   log('== 14m. 审批时附带说明（权限卡片「附说明…」= 终端的 Tab to amend）与停止子代理（托盘「停止」/「全部停止」）：CLI 2.1.332 真机画面');
   await tuiactChecks();
+  log('== 14m2. CLI 2.1.353 的权限框：安全检查原因、自动拒绝倒数（只改文字、不重建卡片）、子代理来源、顶部被挤出屏幕（真机 fixtures/tui_screens_cli_2_1_353.ndjson）');
+  await perm353Checks();
   log('== 14o. 侧栏宽度可拖动（sidebarwidth.js：手柄与 aria、拖动 / 夹紧 / 双击复原、键盘、保存与「刷新」、窗口变窄、右侧停靠面板、抽屉与远程不启用、内容不横向溢出、浅色 / 深色）');
   await sidebarWidthChecks();
   log('== 14n. 项目「+」直接用项目目录（projdir.js）· 没配置服务器时隐藏作业号（serverui.js）· 自动归档的设置 / 提示 /「已归档」（autoarchive.js）');
@@ -3470,6 +3472,117 @@ async function tuiactChecks() {
   }
 }
 function refreshTailFx() { refreshTail(s); }
+
+// ---------- 14m2. CLI 2.1.353 的权限框（SPEC §4.1 / §7）：画面 = 真机 fixtures/tui_screens_cli_2_1_353.ndjson；
+// dialog = 后端 ccr/tui_parse.py 对这些画面的解析结果（tests/test_tui_parse.py 的 TestCli2_1_353 逐项断言同样的值） ----------
+const P353_REASON = 'Dangerous rm operation on working directory or its ancestor: /private/tmp/ccr-pend/work/pv/*';
+const P353_REASON_LONG = "Dangerous rm operation on '*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove";
+function p353AutoDeny(sec) { return { text: 'Claude Code will automatically block this request in ' + fmtCountdown(sec) + ', to avoid holding up an unattended session', seconds: sec }; }
+function p353Dialog(over) {
+  return { kind: 'permission', title: 'Bash command', tool: 'Bash command', agent: null, lines: [], question: 'Do you want to proceed?',
+    preview: ['cd /private/tmp/ccr-pend/work/pv && rm -rf * && ls'], reason: P353_REASON, auto_deny: null, warning: '',
+    description: 'Change to pv directory, recursively delete its contents, and list it', tip: '',
+    options: [{ index: 0, n: 1, label: 'Yes', desc: '', selected: true }, { index: 1, n: 2, label: 'No', desc: '', selected: false }],
+    hints: 'tab to amend · esc to cancel', amendable: [0, 1], amend: null, ...over };
+}
+let p353Plain = null;
+async function p353Show(name, dialog) {
+  if (!p353Plain) {
+    p353Plain = new Map();
+    try {
+      const text = await fetchText('/fixtures/tui_screens_cli_2_1_353.ndjson');
+      for (const l of text.split('\n')) { if (l.trim()) { const d = JSON.parse(l); if (d.plain) p353Plain.set(d.name, d.plain); } }
+    } catch (e) { check(false, '载入 tui_screens_cli_2_1_353.ndjson：' + e.message); }
+  }
+  const base = taFrames && taFrames.get('amend_perm_ready');
+  const st = base ? JSON.parse(JSON.stringify(base.state)) : { busy: false, input: { visible: false, text: '' }, hints: { background: false, send_now: false, queued: [], shells: null } };
+  st.mode = 'bypassPermissions';
+  st.mode_line = null;
+  st.dialog = dialog;
+  curScene = 'p353:' + name;
+  applyEnvelope(state, env('screen', { type: 'screen', state: st, text: (p353Plain.get(name) || '') + '\n' + JSON.stringify(dialog.auto_deny) }));
+}
+async function perm353Checks() {
+  try { await taLoad(); } catch (_) { /* 退回到最小 state */ }
+  const n0 = calls.length;
+  const prevAmend = actions.amend;
+  actions.amend = async (_s, index, text) => { record('amend', { index, text }); };
+  const th = window.ccrTheme;
+  const prevPref = th ? th.pref() : 'system';
+  const card = () => s.view.dialog.querySelector('.dlg-card.kind-permission');
+  try {
+    check(fmtCountdown(109) === '1:49' && fmtCountdown(5) === '0:05' && fmtCountdown(null) === '' && fmtCountdown(-1) === ''
+      && autoDenyText({ seconds: 86, text: 'x' }) === 'Claude Code 将在 1:26 后自动拒绝（避免无人值守时一直卡着）'
+      && /倒数结束后自动拒绝：raw/.test(autoDenyText({ seconds: null, text: 'raw' })) && autoDenyText(null) === '',
+    '纯函数：fmtCountdown / autoDenyText');
+    // A. 主代理的安全检查框：原因 + 倒数
+    await p353Show('perm_safety_main', p353Dialog({ auto_deny: p353AutoDeny(109) }));
+    await raf();
+    let c = card();
+    check(!!c && c.querySelector('.tool-name')?.textContent === 'Bash command' && !c.querySelector('.dlg-agent') && !c.querySelector('.dlg-clipped-note'),
+      '安全检查框（主代理）：工具名 Bash command，没有子代理标签 / 超出屏幕提示');
+    check(c && c.querySelector('.dlg-reason')?.textContent === '安全检查：' + P353_REASON, '安全检查原因醒目一行（「安全检查：…」）');
+    check(c && c.querySelector('.dlg-autodeny-text')?.textContent === 'Claude Code 将在 1:49 后自动拒绝（避免无人值守时一直卡着）'
+      && /automatically block this request in 1:49/.test(c.querySelector('.dlg-autodeny-text')?.title || ''), '自动拒绝倒数：「Claude Code 将在 1:49 后自动拒绝…」（悬停看终端原文）');
+    check(c && [...c.querySelectorAll('.card-actions .muted')].some((x) => x.textContent === 'tab to amend · esc to cancel'), '小写提示行照原样显示');
+    check(c && [...c.querySelectorAll('.dlg-amend-btn')].map((b) => b.dataset.amendIndex).join() === '0,1', '「附说明…」在 Yes / No 旁边');
+    // 倒数每秒变：只改文字，不重建卡片（附说明输入框里正在打的字、焦点、输入法都不受影响）
+    await click(c.querySelector('.dlg-amend-btn'), '附说明（Yes）');
+    let inp = c.querySelector('.dlg-amend-input');
+    inp.value = '先看看目录里有什么';
+    inp.dispatchEvent(new Event('input'));
+    inp.focus();
+    for (const sec of [108, 107, 59]) {
+      await p353Show('perm_safety_main', p353Dialog({ auto_deny: p353AutoDeny(sec) }));
+      await raf();
+    }
+    check(card() === c && document.activeElement === inp && inp.value === '先看看目录里有什么'
+      && c.querySelector('.dlg-autodeny-text').textContent.includes('0:59'), '倒数跳了 3 次：同一张卡片（没有重建），输入框焦点与文字都在，倒数显示 0:59');
+    // B. 后台子代理触发的同一个框
+    await p353Show('perm_safety_sub', p353Dialog({ title: 'Bash command · from the general-purpose agent', agent: 'general-purpose', description: 'Clear contents of pv directory and list it',
+      hints: 'tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel' }));
+    await raf();
+    c = card();
+    check(c && c.querySelector('.tool-name')?.textContent === 'Bash command' && c.querySelector('.dlg-agent')?.textContent === '来自子代理 general-purpose'
+      && !c.querySelector('.dlg-autodeny'), '子代理的框：工具名旁「来自子代理 general-purpose」，没有倒数');
+    await click(c.querySelector('.dlg-opt'), '1. Yes');
+    const ex = calls.at(-1)?.body?.expect;
+    check(calls.at(-1)?.op === 'choose' && calls.at(-1).body.index === 0 && ex && ex.title === 'Bash command · from the general-purpose agent',
+      'choose 的指纹用标题原文（含 "· from the … agent"）');
+    // C. 顶部被挤出屏幕（命令很长）
+    const prev = [];
+    for (let k = 33; k <= 70; k++) prev.push('│ print("manifest entry ' + k + '")');
+    prev.push('│ EOF');
+    await p353Show('perm_safety_main_clipped', p353Dialog({ title: '', tool: '', description: '', preview: prev, reason: P353_REASON_LONG,
+      auto_deny: p353AutoDeny(86), clipped: true, more_above: 38 }));
+    await raf();
+    c = card();
+    const pre = c && c.querySelector('.dlg-preview');
+    const more = c && c.querySelector('.dlg-more-above');
+    check(c && /超出了屏幕/.test(c.querySelector('.tool-name')?.textContent || '') && /顶部（工具名、命令开头）超出了终端/.test(c.querySelector('.dlg-clipped-note')?.textContent || '')
+      && /子代理抽屉/.test(c.querySelector('.dlg-clipped-note')?.textContent || ''), '顶部被挤出屏幕：工具名位置的兜底文案 + 说明（完整命令见上方的工具调用 / 子代理抽屉）');
+    check(!!more && more.textContent === '↑ 上面还有 38 行' && !!pre && more.compareDocumentPosition(pre) === Node.DOCUMENT_POSITION_FOLLOWING
+      && pre.textContent.split('\n')[0] === '│ print("manifest entry 33")' && pre.textContent.split('\n').length === 39, '「↑ 上面还有 38 行」在预览上方，预览是看得见的 39 行（│ 栏原样保留）');
+    check(c && /Claude Code can't follow/.test(c.querySelector('.dlg-reason')?.textContent || '') && /1:26/.test(c.querySelector('.dlg-autodeny-text')?.textContent || ''), '原因与倒数照常显示');
+    await click([...c.querySelectorAll('.dlg-opt')][1], '2. No');
+    check(calls.at(-1)?.op === 'choose' && calls.at(-1).body.index === 1 && calls.at(-1).body.expect?.title === '' && calls.at(-1).body.expect?.preview?.length === 39,
+      'clipped 的框也能点：choose(1)，指纹 title 为空、preview 是看得见的部分');
+    // 浅色 / 深色对比度
+    for (const theme of ['light', 'dark']) {
+      if (th) th.set(theme, { persist: false });
+      await raf();
+      c = card();
+      const cs = ['.dlg-reason', '.dlg-autodeny', '.dlg-clipped-note', '.dlg-more-above'].map((sel) => { const e = c.querySelector(sel); return contrast(taFg(e), taBg(e)); });
+      check(cs.every((x) => x >= 4.5), (theme === 'light' ? '浅色' : '深色') + '：原因 / 倒数 / 超出屏幕提示 / 上面还有 N 行 对比度 ≥ 4.5（' + cs.map((x) => x.toFixed(2)).join(' / ') + '）');
+    }
+    check(calls.slice(n0).every((x) => x.gesture), '本节所有请求都来自点击（共 ' + (calls.length - n0) + ' 个）');
+  } finally {
+    actions.amend = prevAmend;
+    if (th) th.set(prevPref, { persist: false });
+    applyEnvelope(state, env('screen', { type: 'screen', state: { busy: false, input: { visible: true, text: '' }, dialog: null, hints: { background: false, send_now: false, queued: [], shells: null } }, text: '' }));
+    await raf();
+  }
+}
 
 // ---------- 14o. 侧栏宽度可拖动（sidebarwidth.js，SPEC §15.3） ----------
 // 在一个同源 iframe（about:blank，加载同一份 style.css）里放一份真实的界面骨架（取自 index.html 的 #app：侧栏 + 主区域），

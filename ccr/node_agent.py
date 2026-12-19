@@ -1704,8 +1704,15 @@ def footer_agents(lines, box):
     return hint, tasks, rows
 
 
+# CLI 2.1.353 主代理的安全检查框里每秒倒数的一行（"⚠ Claude Code will automatically block this request in 1:49, …"）：
+# 算 tail sha1 前把倒数换成固定占位，否则用户点「Yes」时倒数刚好跳一下就会报"对话框已变化"（其它字的变化仍会让 guard 失败）。
+# **与 ccr.tui_parse.GUARD_COUNTDOWN_RE / guard_tail_sha1 逐字一致**（tests 逐帧比对两份实现）。
+G_COUNTDOWN_RE = re.compile(r"^(\s*⚠\s.*?\bautomatically (?:block|deny|reject) this request in )[^,]*")
+
+
 def tail_sha1(lines, n):
-    return hashlib.sha1("\n".join(lines[-n:]).encode("utf-8", "replace")).hexdigest()
+    tail = lines[-n:]
+    return hashlib.sha1("\n".join(G_COUNTDOWN_RE.sub(r"\1#", l) for l in tail).encode("utf-8", "replace")).hexdigest()
 
 
 def needs_cursor(g):

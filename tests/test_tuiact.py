@@ -323,6 +323,8 @@ class ActSim(SimTUI):
         self.cx = False
         self.armed = False
         self.ignore_chord = 0    # 测试钩子：前 n 次 Ctrl+X Ctrl+K 没反应
+        self.v353 = False        # CLI 2.1.353 版式：小写提示行 + 安全检查原因 + 每次读屏都跳一下的自动拒绝倒数
+        self.tick = 0
 
     def _label(self, i):
         base = LABS[i]
@@ -337,11 +339,20 @@ class ActSim(SimTUI):
         with self.lock:
             if self.view == "perm":
                 lines = self._body(8) + [RULE, " Bash command", " Create probe file", "╌" * 80, " " + self.perm_cmd,
-                                         "╌" * 80, " Do you want to proceed?"]
+                                         "╌" * 80]
+                if self.v353:
+                    self.tick += 1
+                    lines += ["", " │ Dangerous rm operation on working directory or its ancestor: /w/pv/*",
+                              " ⚠ Claude Code will automatically block this request in 1:%02d, to avoid holding up an "
+                              "unattended session" % (59 - self.tick % 60), "", ""]
+                lines += [" Do you want to proceed?"]
                 for i in range(4):
                     lines.append((" ❯ " if self.sel == i else "   ") + "%d. %s" % (i + 1, self._label(i)))
                 tab = self.sel in (0, 3) and not self.amend_on
-                lines += ["", " Esc to cancel · Tab to amend" if tab else " Esc to cancel"]
+                if self.v353:
+                    lines += ["", " tab to amend · esc to cancel" if tab else " esc to cancel"]
+                else:
+                    lines += ["", " Esc to cancel · Tab to amend" if tab else " Esc to cancel"]
                 return "\n".join(lines)
             if self.view != "idle" or not (self.rows or self.shells or self.armed):
                 return super().render()
@@ -531,6 +542,29 @@ class TestSessionFlows(SessionBase):
         pastes = [p for op, p in self.rem.log if op == "paste" and p["sid"] == sid]
         self.assertEqual(pastes[-1]["text"], "先确认目录再执行")
         self.assertEqual(set(pastes[-1]["guard"]), {"tail"})
+
+    def test_amend_and_choose_cli353(self):
+        """CLI 2.1.353：提示行小写（"tab to amend · esc to cancel"），安全检查框的倒数每次读屏都在跳——
+        附带说明（Tab → 粘贴 → 连续两帧一致 → Enter）与普通选择都照常成功（guard 两端都把倒数规范化）。"""
+        m = self.mgr()
+        sid = self.start(m)
+        t = self.tui(sid)
+        t.v353 = True
+        t, fp = self.perm(m, sid)
+        d = m._fresh(m._get(sid))["dialog"]
+        self.assertEqual((d["hints"], d["amendable"]), ("tab to amend · esc to cancel", [0, 3]))
+        self.assertEqual(d["auto_deny"]["seconds"] // 60, 1)
+        n0 = len(self.keyops(sid))
+        r = m.amend_choose(sid, 0, "先确认目录", fp)
+        self.assertTrue(r["ok"])
+        self.assertEqual(t.notes, [(0, "先确认目录")])
+        self.assertEqual([k["keys"] for k in self.keyops(sid)[n0:]], [["Tab"], ["Enter"]])
+        t, fp = self.perm(m, sid)
+        t.v353 = True
+        r = m.choose(sid, 3, expect=fp)
+        self.assertTrue(r["ok"])
+        self.assertEqual(t.notes[-1], (3, None))
+        self.assertGreater(t.tick, 5)
 
     def test_amend_no(self):
         m = self.mgr()
@@ -981,6 +1015,53 @@ class TestFakeEndToEnd(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.wait(lambda: s.subs.summary(run[0]["agent_id"])["status"] == "killed", "killed all", m, sid)
         self.assertEqual(m.get_screen(sid)["state"]["input"]["text"], "")
+
+    def test_safety_353(self):
+        """fake 的 CLI 2.1.353 安全检查框（真 tmux + node_agent + fake_tui）：倒数每秒在跳——带着倒数跳之前算的 guard 发键，
+        agent 仍放行；choose（带 expect 指纹）选 Yes 成功；顶部被挤出屏幕的长命令版也能附说明并批准。"""
+        m = self.mgr()
+        sid = m.create(jobid="12345", cwd="~/proj")["sid"]
+        self.wait(lambda: m.get_meta(sid)["state"] == "idle", "idle", m, sid)
+        s = m._get(sid)
+
+        def dlg():
+            return m.get_screen(sid)["state"].get("dialog") or {}
+
+        m.send_message(sid, "/safety 清理")
+        self.wait(lambda: dlg().get("auto_deny"), "safety", m, sid)
+        d = m._fresh(s)["dialog"]
+        self.assertEqual((d["kind"], d["tool"], d["hints"]), ("permission", "Bash command", "tab to amend · esc to cancel"))
+        self.assertTrue(d["reason"].startswith("Dangerous rm operation"))
+        sec0 = d["auto_deny"]["seconds"]
+        fp = S.dialog_fingerprint(d)
+        with s.lock:
+            g = S._dialog_tail_guard(s.screen_text)
+        self.assertIsNotNone(g)
+        self.wait(lambda: (dlg().get("auto_deny") or {}).get("seconds") not in (None, sec0), "tick", m, sid, 5)
+        m._keys(s, ["Down"], guard=g)          # 倒数已经跳了：旧 guard 照样通过（只是把光标移到 No）
+        self.wait(lambda: tui_parse.selected_index(dlg()) == 1, "down", m, sid, 5)
+        r = m.choose(sid, 0, expect=fp)         # 选回 Yes 并回车（中途倒数可能再跳）
+        self.assertTrue(r["ok"], r)
+        self.wait(lambda: "已批准（fake" in m.get_screen(sid)["text"], "yes", m, sid)
+        self.wait(lambda: m.get_meta(sid)["state"] == "idle", "idle2", m, sid)
+        # 顶部被挤出屏幕（长 heredoc）：卡片可选、可附说明
+        m.send_message(sid, "/safetylong 重建")
+        self.wait(lambda: dlg().get("clipped"), "clipped", m, sid)
+        d = m._fresh(s)["dialog"]
+        self.assertEqual((d["kind"], d["title"], d["amendable"]), ("permission", "", [0, 1]))
+        self.assertGreater(d["more_above"], 0)
+        with s.lock:
+            self.assertIsNotNone(S._dialog_tail_guard(s.screen_text))
+        r = m.amend_choose(sid, 0, "先备份再删", S.dialog_fingerprint(d))
+        self.assertTrue(r["ok"], r)
+        self.wait(lambda: "收到你附带的说明：「先备份再删」" in m.get_screen(sid)["text"], "amend", m, sid)
+        self.wait(lambda: m.get_meta(sid)["state"] == "idle", "idle3", m, sid)
+        # 再来一次 clipped，直接选 No
+        m.send_message(sid, "/safetylong 再来")
+        self.wait(lambda: dlg().get("clipped"), "clipped2", m, sid)
+        r = m.choose(sid, 1, expect=S.dialog_fingerprint(m._fresh(s)["dialog"]))
+        self.assertTrue(r["ok"], r)
+        self.wait(lambda: not dlg(), "gone", m, sid)
 
 
 if __name__ == "__main__":

@@ -1162,3 +1162,232 @@ class TestAsk2_1_346(unittest.TestCase):
         """权限框等其它对话框不会被认成新提问框。"""
         for name in ("perm", "perm_write", "model", "effort"):
             self.assertNotEqual(D(name)["dialog"].get("style"), "ask", name)
+
+
+CLI353 = _load("tui_screens_cli_2_1_353.ndjson")
+
+
+def C353(name):
+    return parse_screen(CLI353[name]["plain"])
+
+
+class TestCli2_1_353(unittest.TestCase):
+    """CLI 2.1.353 的权限框（2026-12-19 真机，fixtures/tui_screens_cli_2_1_353.ndjson）：小写提示行、内置安全检查的原因行与
+    自动拒绝倒数、子代理来源、框比终端高时顶部被挤出屏幕（以前 dialog=None → 只显示"画面未识别"的横幅，卡片点不了）。"""
+
+    REASON = "Dangerous rm operation on working directory or its ancestor: /private/tmp/ccr-pend/work/pv/*"
+    REASON_LONG = ("Dangerous rm operation on '*': Claude Code can't follow the directory changes in this command, "
+                   "so it can't tell what that would remove")
+    SUB_HINT = "tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel"
+
+    def labels(self, d):
+        return [(o["label"], o["selected"]) for o in d["options"]]
+
+    def test_every_screen_is_covered(self):
+        self.assertEqual(CLI353["_about"]["cli"], "2.1.353")
+        self.assertEqual({n for n, d in CLI353.items() if "plain" in d}, {
+            "perm_safety_main", "perm_safety_sub", "perm_safety_main_clipped", "perm_safety_sub_clipped",
+            "perm_safety_sub_clipped_amend_yes", "perm_safety_sub_clipped_no", "perm_safety_sub_clipped_amend_no",
+            "perm_manual_bash", "perm_manual_write", "safety_autoblocked"})
+        for n, d in CLI353.items():
+            if "plain" not in d or n == "safety_autoblocked":
+                continue
+            r = parse_screen(d["plain"])
+            self.assertFalse(r["input"]["visible"], n)
+            self.assertEqual(r["dialog"]["kind"], "permission", n)
+            self.assertIsNotNone(S_._dialog_tail_guard(d["plain"]), n)
+            self.assertFalse(r["busy"], n)
+
+    def test_safety_main(self):
+        d = C353("perm_safety_main")["dialog"]
+        self.assertEqual((d["title"], d["tool"], d["agent"]), ("Bash command", "Bash command", None))
+        self.assertEqual(d["description"], "Change to pv directory, recursively delete its contents, and list it")
+        self.assertEqual(d["preview"], ["cd /private/tmp/ccr-pend/work/pv && rm -rf * && ls"])
+        self.assertEqual(d["reason"], self.REASON)
+        self.assertEqual(d["auto_deny"], {"text": "Claude Code will automatically block this request in 1:49, to avoid "
+                                                  "holding up an unattended session", "seconds": 109})
+        self.assertEqual(d["warning"], "")
+        self.assertEqual(d["question"], "Do you want to proceed?")
+        self.assertEqual(self.labels(d), [("Yes", True), ("No", False)])
+        self.assertEqual(d["hints"], "tab to amend · esc to cancel")
+        self.assertEqual((d["amendable"], d["amend"]), ([0, 1], None))
+        self.assertNotIn("clipped", d)
+        self.assertNotIn("more_above", d)
+
+    def test_safety_sub(self):
+        d = C353("perm_safety_sub")["dialog"]
+        # 标题保持原文（在对话框指纹里），工具名去掉 "· from the … agent"
+        self.assertEqual((d["title"], d["tool"], d["agent"]),
+                         ("Bash command · from the general-purpose agent", "Bash command", "general-purpose"))
+        self.assertEqual(S_.dialog_fingerprint(d)["title"], "Bash command · from the general-purpose agent")
+        self.assertEqual(d["description"], "Clear contents of pv directory and list it")
+        self.assertEqual(d["reason"], self.REASON)
+        self.assertIsNone(d["auto_deny"])
+        self.assertEqual(d["hints"], self.SUB_HINT)
+        self.assertEqual((d["amendable"], d["amend"]), ([0, 1], None))
+
+    def test_clipped_main(self):
+        r = C353("perm_safety_main_clipped")
+        d = r["dialog"]
+        self.assertTrue(d["clipped"])
+        self.assertEqual(d["more_above"], 38)
+        self.assertEqual((d["title"], d["tool"], d["agent"], d["description"]), ("", "", None, ""))
+        self.assertEqual(len(d["preview"]), 39)
+        self.assertEqual(d["preview"][0], '│ print("manifest entry 33")')    # 去掉一格缩进，│ 栏原样保留
+        self.assertEqual(d["preview"][-1], "│ EOF")
+        self.assertEqual(d["reason"], self.REASON_LONG)                      # 预览行虽然也以 │ 开头，但在下边框之前
+        self.assertEqual(d["auto_deny"]["seconds"], 86)
+        self.assertEqual(self.labels(d), [("Yes", True), ("No", False)])     # "↑ 38 more lines" 不进选项 / 续行
+        self.assertEqual(d["hints"], "tab to amend · esc to cancel")
+        self.assertEqual((d["amendable"], d["amend"]), ([0, 1], None))
+        self.assertEqual(r["live"], None)
+        self.assertIsNone(r["echo"])
+
+    def test_clipped_sub_states(self):
+        d = C353("perm_safety_sub_clipped")["dialog"]
+        self.assertEqual((d["clipped"], d["more_above"], d["tool"], d["agent"]), (True, 36, "", None))
+        self.assertEqual(d["preview"][0], '│ print("manifest entry 31")')
+        self.assertEqual((d["reason"], d["auto_deny"], d["hints"]), (self.REASON, None, self.SUB_HINT))
+        y = C353("perm_safety_sub_clipped_amend_yes")["dialog"]
+        self.assertEqual(y["hints"], "ctrl+x ctrl+k twice to stop background agents · esc to cancel")
+        self.assertEqual(y["amend"], {"index": 0, "base": "Yes", "text": "", "placeholder": True})
+        self.assertEqual(y["more_above"], 36)
+        n = C353("perm_safety_sub_clipped_no")["dialog"]
+        self.assertEqual(self.labels(n), [("Yes", False), ("No", True)])
+        self.assertEqual((n["amendable"], n["amend"]), ([0, 1], None))
+        na = C353("perm_safety_sub_clipped_amend_no")["dialog"]
+        self.assertEqual(na["amend"], {"index": 1, "base": "No", "text": "", "placeholder": True})
+        # 同一个框：基础指纹一致（附说明的流程据此核对）
+        from ccr import tuiact
+        fp = S_.dialog_fingerprint(d)
+        self.assertTrue(S_.fingerprint_matches(n, fp))
+        self.assertTrue(S_.fingerprint_matches(tuiact._base_dialog(y, 0, "Yes"), fp))
+        self.assertTrue(S_.fingerprint_matches(tuiact._base_dialog(na, 1, "No"), fp))
+
+    def test_manual(self):
+        d = C353("perm_manual_bash")["dialog"]
+        self.assertEqual((d["tool"], d["agent"], d["reason"], d["auto_deny"]), ("Bash command", None, "", None))
+        self.assertEqual(d["description"], "Create empty probe353.txt file via touch")
+        self.assertEqual(d["preview"], ["touch /private/tmp/ccr-pend/work/probe353.txt"])
+        self.assertEqual(len(d["options"]), 4)
+        self.assertEqual(d["hints"], "tab to amend · esc to cancel")
+        self.assertEqual(d["amendable"], [0, 3])
+        w = C353("perm_manual_write")["dialog"]
+        self.assertEqual((w["tool"], w["description"], w["question"]), ("Create file", "probe353.md", "Do you want to create probe353.md?"))
+        self.assertEqual(w["preview"], [" 1 alpha", " 2 beta", " 3 gamma"])
+        self.assertEqual(w["hints"], "tab to amend · esc to cancel")
+        self.assertEqual(w["amendable"], [0, 2])
+
+    def test_autoblocked(self):
+        r = C353("safety_autoblocked")
+        self.assertIsNone(r["dialog"])
+        self.assertTrue(r["input"]["visible"])
+        self.assertEqual(r["mode"], "bypassPermissions")
+        self.assertIsNone(S_._dialog_tail_guard(CLI353["safety_autoblocked"]["plain"]))
+
+    def test_countdown_not_in_signatures(self):
+        """倒数每秒变：对话框指纹 / 按键响应签名 / 提示音签名都不能跟着变（否则每秒都是"新对话框"）。"""
+        t = CLI353["perm_safety_main"]["plain"]
+        a = parse_screen(t)["dialog"]
+        b = parse_screen(t.replace("in 1:49,", "in 1:48,"))["dialog"]
+        self.assertEqual(b["auto_deny"]["seconds"], 108)
+        self.assertEqual(S_.dialog_fingerprint(a), S_.dialog_fingerprint(b))
+        self.assertEqual(S_._dialog_sig(a), S_._dialog_sig(b))
+        self.assertEqual(S_._notify_sig(a), S_._notify_sig(b))
+        self.assertEqual(S_._dialog_tail_guard(t), S_._dialog_tail_guard(t.replace("in 1:49,", "in 0:07,")))
+        self.assertNotEqual(S_._dialog_tail_guard(t), S_._dialog_tail_guard(t.replace("pv/*", "pw/*")))
+
+    def test_auto_deny_formats(self):
+        t = CLI353["perm_safety_main"]["plain"]
+        for tok, sec in (("0:05", 5), ("1:02:03", 3723), ("59s", 59), ("1m 5s", 65)):
+            d = parse_screen(t.replace("in 1:49,", "in %s," % tok))["dialog"]
+            self.assertEqual(d["auto_deny"]["seconds"], sec, tok)
+        # 其它 ⚠ 行 → warning；折行并进去
+        d = parse_screen(t.replace(" ⚠ Claude Code will automatically block this request in 1:49, to avoid holding up "
+                                   "an unattended session", " ⚠ Something else\n   continued here"))["dialog"]
+        self.assertEqual((d["auto_deny"], d["warning"]), (None, "Something else continued here"))
+
+    def test_hints_case(self):
+        """提示行大小写都认，但编号选项行 / "↑ N more lines" 绝不是提示行。"""
+        h = tui_parse._hints_of
+        self.assertEqual(h(["x", " tab to amend · esc to cancel"])[0], "tab to amend · esc to cancel")
+        self.assertEqual(h(["x", " esc to cancel"])[0], "esc to cancel")
+        self.assertEqual(h(["x", " Esc to cancel · Tab to amend"])[0], "Esc to cancel · Tab to amend")
+        self.assertEqual(h(["x", " … · esc to cancel"])[0], "… · esc to cancel")
+        self.assertEqual(h(["x", "   3. No, and tell Claude what to do differently (esc)"]), ("", -1))
+        self.assertEqual(h(["x", " ❯ 2. No, press Enter to cancel · Tab"]), ("", -1))
+        self.assertEqual(h(["x", " ↑ 38 more lines"]), ("", -1))
+        self.assertEqual(h(["x", " you need to enter your password"]), ("", -1))
+        self.assertTrue(tui_parse.has_amend_hint("tab to amend · esc to cancel"))
+        self.assertTrue(tui_parse.has_amend_hint("Esc to cancel · Tab to amend"))
+        self.assertFalse(tui_parse.has_amend_hint("esc to cancel"))
+        self.assertFalse(tui_parse.has_amend_hint(None))
+
+    def test_old_option_line_not_hint(self):
+        """旧版提示行缺失、最后一行是带 "(esc)" 的选项：仍是选项，不会被当成提示行吃掉。"""
+        text = DIALOGS["perm"]["plain"]
+        lines = text.rstrip("\n").split("\n")
+        k = max(i for i, l in enumerate(lines) if "Esc to cancel" in l)
+        lines[k] = "   5. No, and tell Claude what to do differently (esc)"
+        d = parse_screen("\n".join(lines))["dialog"]
+        self.assertEqual(d["hints"], "")
+        self.assertEqual(d["options"][-1]["label"], "No, and tell Claude what to do differently (esc)")
+
+    def test_clipped_detection_is_strict(self):
+        """顶部被挤出屏幕的判定要收紧：普通正文 / 忙碌画面 / 缺提示行 / 缺选中项都不是对话框。"""
+        t = CLI353["perm_safety_main_clipped"]["plain"]
+        self.assertEqual(tui_parse.dialog_region(tui_parse.screen_lines(t)), (0, True))
+        rows = t.rstrip("\n").split("\n")
+        cases = {
+            "没有提示行": rows[:-1],
+            "提示行不是 esc to cancel": rows[:-1] + [" enter to view · x to stop"],
+            "没有选中项": [l.replace("❯", " ") for l in rows],
+            "只有一项": [l for l in rows if "2. No" not in l],
+            "编号不从 1 起": [l.replace("1. Yes", "3. Yes") for l in rows],
+            "选项上面没有内容": rows[-4:],
+            "忙碌画面（最后是模式行）": rows[:-1] + ["  ⏵⏵ bypass permissions on · esc to interrupt"],
+            "正文里的编号列表": ["⏺ 步骤：", "  1. 打开", "  2. 关闭", "", "  esc to cancel 是快捷键"],
+        }
+        for what, ls in cases.items():
+            text = "\n".join(ls)
+            self.assertIsNone(tui_parse.dialog_region(tui_parse.screen_lines(text)), what)
+            self.assertIsNone(parse_screen(text)["dialog"], what)
+            self.assertIsNone(S_._dialog_tail_guard(text), what)
+
+    def test_clipped_generic_no_crash(self):
+        """顶部被挤出屏幕的其它对话框（提问框等）：退成 generic / question 都行，不抛异常，选项可点。"""
+        ask = ASK346["ask_single"]["plain"].split("\n")
+        body = [l for l in ask if l.startswith("    ") or l.startswith("  ❯") or "to navigate" in l]
+        r = parse_screen("\n".join(["  这是一个很长的问题的后半段"] + body))
+        d = r["dialog"]
+        self.assertTrue(d["clipped"])
+        self.assertIn(d["kind"], ("generic", "question"))
+        self.assertEqual([o["label"] for o in d["options"]][:2], ["猫", "狗"])
+        self.assertEqual(d["hints"], "↑/↓ to navigate · enter to select · esc to cancel")
+        json.dumps(r, ensure_ascii=False)
+
+    def test_more_lines_in_normal_dialog(self):
+        """非 clipped 的框里出现 "↑ N more lines" 也一样处理（不混进选项 / 提示）。"""
+        rows = CLI353["perm_safety_sub"]["plain"].rstrip("\n").split("\n")
+        rows[-2] = " ↑ 3 more lines"
+        d = parse_screen("\n".join(rows))["dialog"]
+        self.assertEqual((d.get("clipped"), d["more_above"]), (None, 3))
+        self.assertEqual(self.labels(d), [("Yes", True), ("No", False)])
+        self.assertEqual(d["hints"], self.SUB_HINT)
+
+    def test_old_fixtures_never_clipped(self):
+        """旧 fixtures 的所有画面都不会被判成 clipped（顶部被挤出屏幕）。"""
+        texts = []
+        for p in sorted(FIX.glob("tui_screens_*.ndjson")):
+            if "2_1_353" in p.name:
+                continue
+            for line in p.read_text("utf-8").splitlines():
+                d = json.loads(line)
+                if isinstance(d.get("plain"), str):
+                    texts.append(d["plain"])
+                texts += [f["s"] for f in d.get("frames") or () if isinstance(f, dict) and "s" in f]
+        texts += [p.read_text("utf-8") for p in sorted(FIX.rglob("*.txt"))]
+        self.assertGreater(len(texts), 150)
+        for t in texts:
+            d = parse_screen(t)["dialog"]
+            self.assertFalse(d and d.get("clipped"), t[-300:])

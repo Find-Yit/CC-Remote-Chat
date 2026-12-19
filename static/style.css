@@ -1023,6 +1023,21 @@ details.ctx-sec { display: block; }
 .dlg-sub { margin-top: 8px; display: flex; gap: 6px; align-items: center; }
 .dlg-pre-wrap { white-space: pre-wrap; }
 .dlg-preview { margin-top: 8px; }
+/* 权限框（CLI 2.1.353）：子代理来源、顶部被挤出屏幕的提示、安全检查原因、自动拒绝倒数 */
+.dlg-sub { flex-wrap: wrap; }
+.dlg-agent { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.dlg-agent svg { width: 12px; height: 12px; }
+.dlg-clipped-note, .dlg-reason, .dlg-autodeny { margin-top: 8px; display: flex; gap: 7px; align-items: flex-start; font-size: 12.5px; line-height: 1.5; padding: 6px 10px; border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.dlg-clipped-note svg, .dlg-reason svg, .dlg-autodeny svg { flex: none; width: 14px; height: 14px; margin-top: 2px; }
+.dlg-clipped-note { color: var(--text-2); background: var(--bg-elev); border: 1px dashed var(--border-strong); }
+/* 文字色往正文色混一些：浅色 / 深色下对比度都 ≥ 4.5（回放页第 14m2 节量） */
+.dlg-reason { color: color-mix(in srgb, var(--err) 72%, var(--text)); background: color-mix(in srgb, var(--err) 8%, transparent); border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border)); }
+.dlg-reason svg { color: var(--err); }
+.dlg-reason b { font-weight: 650; }
+.dlg-autodeny { color: color-mix(in srgb, var(--warn) 55%, var(--text)); background: var(--warn-soft); font-variant-numeric: tabular-nums; }
+.dlg-autodeny svg { color: var(--warn); }
+.dlg-warning { margin-top: 6px; }
+.dlg-more-above { margin-top: 8px; color: var(--text-2); }
 .dlg-question { margin-top: 10px; font-size: 14px; font-weight: 550; white-space: pre-wrap; }
 .dlg-raw { margin-top: 8px; font-size: 13px; color: var(--text-2); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dlg-generic { margin-top: 8px; white-space: pre; overflow-x: auto; }

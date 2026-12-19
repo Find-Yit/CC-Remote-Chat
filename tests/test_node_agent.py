@@ -1076,6 +1076,49 @@ class GuardUnitTests(unittest.TestCase):
         self.assertEqual(node_agent.tmux_literal("/plain"), "/plain")
 
 
+    def test_tail_countdown_normalized(self):
+        """CLI 2.1.353 主代理安全检查框的每秒倒数（"⚠ … automatically block this request in 1:49, …"）：agent 与本地的
+        tail sha1 都把倒数规范化（两份实现逐字一致，逐帧比对）；倒数跳了 guard 仍通过，其它字变了仍失败。"""
+        from ccr import session as S, tui_parse
+        self.assertEqual(node_agent.G_COUNTDOWN_RE.pattern, tui_parse.GUARD_COUNTDOWN_RE.pattern)
+        texts = []
+        for p in sorted((ROOT / "fixtures").glob("tui_screens_*.ndjson")):
+            with open(p, encoding="utf-8") as f:
+                for line in f:
+                    d = json.loads(line)
+                    if isinstance(d.get("plain"), str):
+                        texts.append(d["plain"])
+                    texts += [x["s"] for x in d.get("frames") or () if isinstance(x, dict) and "s" in x]
+        texts += [p.read_text(encoding="utf-8") for p in sorted((ROOT / "fixtures").rglob("*.txt"))]
+        c353 = {d["name"]: d for d in map(json.loads, (ROOT / "fixtures" / "tui_screens_cli_2_1_353.ndjson")
+                                          .read_text(encoding="utf-8").splitlines())}
+        main, clipped = c353["perm_safety_main"]["plain"], c353["perm_safety_main_clipped"]["plain"]
+        for tok in ("1:48", "0:59", "0:00", "12s", "1m 5s"):
+            texts += [main.replace("in 1:49,", "in %s," % tok), clipped.replace("in 1:26,", "in %s," % tok)]
+        guards = 0
+        for t in texts:
+            lines = node_agent.screen_lines(t)
+            g = S._dialog_tail_guard(t)
+            if g is None:
+                continue
+            guards += 1
+            self.assertEqual(node_agent.tail_sha1(lines, g["tail"]["n"]), g["tail"]["sha1"])
+            self.assertEqual(tui_parse.guard_tail_sha1(lines[-g["tail"]["n"]:]), g["tail"]["sha1"])
+            self.assertIsNone(node_agent.check_guard(t, g))
+        self.assertGreater(guards, 60)
+        # 倒数跳了：通过；同一行里别的字 / 原因 / 选项变了：失败
+        for base, cur in ((main, "in 1:49,"), (clipped, "in 1:26,")):
+            g = S._dialog_tail_guard(base)
+            for tok in ("1:48", "0:01", "9s"):
+                self.assertIsNone(node_agent.check_guard(base.replace(cur, "in %s," % tok), g), tok)
+            for a, b in ((cur + " to avoid", cur + " to dodge"), ("Dangerous rm", "Dangerous mv"), ("❯ 1. Yes", "  1. Yes"),
+                         ("will automatically block", "will automatically allow")):
+                self.assertEqual(node_agent.check_guard(base.replace(a, b), g), "对话框已变化", b)
+        # 正文里同样的句子（不是 ⚠ 开头）不规范化
+        self.assertEqual(node_agent.G_COUNTDOWN_RE.sub(r"\1#", "x automatically block this request in 1:49, y"),
+                         "x automatically block this request in 1:49, y")
+
+
 class TransientTmuxTests(unittest.TestCase):
     """中 2：只有确定 "no server running" 才判会话退出；tmux 暂时失败（超时等）不能把活着的会话报成 exited。"""
 

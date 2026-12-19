@@ -773,7 +773,11 @@ function sessionTitle(s) {
 
 function currentMode(s) {
   const st = s.screen && !s.screen.stale ? s.screen.state : null;
-  return (st && st.mode) || s.meta.mode || (s.meta.launch && s.meta.launch.permission_mode) || '';
+  // 有对话框时模式行被盖住，解析器的 mode 只是默认值 "manual"：改用后端记住的上一次看到的模式（session._apply_screen），
+  // 还没见过模式行（刚启动就弹信任框）时按启动参数推断
+  const la = s.meta.launch || {};
+  const launched = la.permission_mode || (la.skip_permissions ? 'bypassPermissions' : '');
+  return (st && !st.dialog && st.mode) || s.meta.mode || launched || (st && st.mode) || '';
 }
 
 function modelLabel(s) {

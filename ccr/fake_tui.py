@@ -13,6 +13,11 @@ fixtures/tui_screens_*.ndjson（真实 Claude Code v2.1.330 的画面）。
          Read 该图片（toolUseResult.file.base64 重复一份），回复里用 markdown 图片引用它
   /codex （Codex 任务演示，SPEC §17）写一条 Bash tool_use「cd <cwd> && codexctl start fake_codex_demo …」，
          fake agent 的假 codexd 任务挂到这张卡片上（只写 transcript，不执行任何命令）
+  /safety  仿 CLI 2.1.353 的内置安全检查确认框（bypass 模式也弹；fixtures/tui_screens_cli_2_1_353.ndjson）：小写提示行、
+         预览下面 "│ Dangerous rm operation on …"（原因）与每秒倒数的 "⚠ Claude Code will automatically block this request in
+         M:SS, …"，倒数到 0 自动拒绝（"Not run · permission denied"）；CCR_FAKE_AUTODENY = 倒数秒数（默认 120）
+  /safetylong  同上，但命令是很长的 heredoc：框比终端高、顶部被挤出屏幕，选项下面一行 " ↑ N more lines"
+  /safetysub   同 /safety，但标题是 "Bash command · from the general-purpose agent"（后台子代理触发的，没有倒数）
   /bg    运行一个较慢的 Bash 命令，下方显示 "(ctrl+b ctrl+b (twice) to run in background)"；Ctrl+B 转入后台
          （"Ran 1 shell command"，底栏 "· 1 shell"，结束行 "… · 1 shell still running"）
 忙时提交的消息进入队列：显示连续的 "❯ <消息>" + 一行共用的 "⎿  Queued · ctrl+x ctrl+s to send now"，输入框占位
@@ -159,6 +164,18 @@ IMAGE_TOKEN_RE = re.compile(r"\[Image #(\d+)\]")
 PROBE_CMD = "touch /tmp/ccr_fake_probe"
 PROBE_DESC = "Create probe file in /tmp"
 WRITE_FILE = ".ccr_fake_write.txt"
+# CLI 2.1.353 的内置安全检查（/safety、/safetylong、/safetysub）。只是画框，选 Yes 也绝不执行任何命令
+SAFETY_DESC = "Change to pv directory, recursively delete its contents, and list it"
+SAFETY_CMD = "cd %s/pv && rm -rf * && ls"
+SAFETY_REASON = "Dangerous rm operation on working directory or its ancestor: %s/pv/*"
+SAFETY_LONG_DESC = "Rebuild render manifest and clear stale output"
+SAFETY_LONG_REASON = ("Dangerous rm operation on '*': Claude Code can't follow the directory changes in this command, "
+                      "so it can't tell what that would remove")
+SAFETY_LONG_LINES = 70
+SAFETY_AUTODENY = ("Claude Code will automatically block this request in %s, to avoid holding up an unattended "
+                   "session")
+SAFETY_DENIED = "Permission for this command was denied by a built-in Claude Code safety check"
+SAFETY_SUB_HINT = "ctrl+x ctrl+k twice to stop background agents"
 ASK_Q = {"question": "你更喜欢红色还是蓝色？", "header": "颜色偏好",
          "options": [{"label": "红色", "description": "选择红色"}, {"label": "蓝色", "description": "选择蓝色"}],
          "multiSelect": False}
@@ -907,7 +924,12 @@ class FakeClaude(object):
         if d is not None and d.kind == "trust":
             lines = self.trust_lines(W)
         else:
-            if d is not None and d.kind in ("perm", "ask"):
+            if d is not None and d.kind == "perm" and getattr(d, "v353", False):
+                # CLI 2.1.353：提示行就是屏幕最后一行；框比终端高时顶部被挤出屏幕，提示行上面的空行换成 " ↑ N more lines"
+                bottom = ["─" * W] + self.perm_lines(W)
+                if len(bottom) > H and len(bottom) >= 2 and not bottom[-2].strip():
+                    bottom[-2] = " ↑ %d more lines" % (len(bottom) - H)
+            elif d is not None and d.kind in ("perm", "ask"):
                 bottom = ["─" * W] + (self.perm_lines(W) if d.kind == "perm" else self.ask_lines(W)) + [""]
             elif d is not None and d.kind in ("model", "effort"):
                 bottom = ["▔" * W] + (self.model_lines(W) if d.kind == "model" else self.effort_lines(W)) + [""]
@@ -1010,6 +1032,8 @@ class FakeClaude(object):
 
     def perm_lines(self, W):
         d = self.dialog
+        if getattr(d, "v353", False):
+            return self.perm_lines_353(W)
         out = [" " + d.title]
         if d.tip:
             out += wrap('Tip: auto mode handles these prompts for you — choose "switch to auto mode" below',
@@ -1027,6 +1051,48 @@ class FakeClaude(object):
         tab = d.cursor in self.amendable(d) and not getattr(d, "amend_on", False)
         out += ["", " Esc to cancel · Tab to amend" if tab else " Esc to cancel"]
         return out
+
+    def amend_labels(self, d):
+        labels = list(d.options)
+        amends = getattr(d, "amends", {})
+        for i in self.amendable(d):
+            base = labels[i]
+            if i == d.cursor and getattr(d, "amend_on", False):
+                labels[i] = base + ", " + (amends.get(i) or AMEND_PLACEHOLDER[base])
+            elif i != d.cursor and amends.get(i):
+                labels[i] = base + ", " + amends[i]
+        return labels
+
+    def deny_left(self, d):
+        """自动拒绝还剩几秒（没有倒数 → None）。"""
+        at = getattr(d, "deny_at", None)
+        if at is None:
+            return None
+        return max(0, int(at - time.time() + 0.999))
+
+    def perm_lines_353(self, W):
+        """CLI 2.1.353 的权限框（fixtures/tui_screens_cli_2_1_353.ndjson）：标题可带 "· from the general-purpose agent"；
+        预览下边框之后一个空行、"│ 原因"、主代理还有每秒倒数的 "⚠ … in M:SS, …"；问题前的空行（有倒数时两个）；
+        提示行小写 "tab to amend · esc to cancel"（子代理的中间多 "ctrl+x ctrl+k twice to stop background agents"）。"""
+        d = self.dialog
+        title = d.title + (" · from the %s agent" % d.agent if getattr(d, "agent", None) else "")
+        out = [" " + title] + wrap(d.subtitle, W - 1, " ", " ") + ["", "╌" * W] + d.preview + ["╌" * W, ""]
+        out += wrap(d.reason, W - 3, " │ ", " │ ")
+        left = self.deny_left(d)
+        if left is not None:
+            out += wrap(SAFETY_AUTODENY % ("%d:%02d" % (left // 60, left % 60)), W - 3, " ⚠ ", "   ") + [""]
+        out += ["", " " + d.question]
+        out += self.option_lines(W, self.amend_labels(d), d.cursor)
+        tab = d.cursor in self.amendable(d) and not getattr(d, "amend_on", False)
+        parts = (["tab to amend"] if tab else []) + ([SAFETY_SUB_HINT] if getattr(d, "agent", None) else []) + ["esc to cancel"]
+        out += ["", " " + " · ".join(parts)]
+        return out
+
+    def tick_dialog(self):
+        """自动拒绝的倒数到 0：CLI 自己拒绝（不是用户按的键）。"""
+        d = self.dialog
+        if d is not None and d.kind == "perm" and self.deny_left(d) == 0:
+            self.resolve("autodeny")
 
     # ---------------------------------------------------------- 权限框的「附带说明」（Tab to amend）
     @staticmethod
@@ -1696,6 +1762,81 @@ class FakeClaude(object):
         opts.append("No")
         return opts
 
+    def turn_safety(self, msg, long=False, sub=False):
+        """仿 CLI 2.1.353 的内置安全检查（safetyCheck / dangerousRemoval）：不论权限模式都弹确认框；主代理的框有约 2 分钟
+        的倒数，到 0 自动拒绝。绝不执行任何命令（选 Yes 也只是假装）。"""
+        yield self.think
+        work = self.cwd.rstrip("/") or "/"
+        if long:
+            body = ['print("manifest entry %d")' % k for k in range(1, SAFETY_LONG_LINES + 1)]
+            command = "cd %s && rm -rf pv/* && python3 - <<'EOF'\n%s\nEOF" % (work, "\n".join(body))
+            preview = [" cd %s && rm -rf pv/* && python3 - <<'EOF'" % work] + [" │ " + x for x in body] + [" │ EOF"]
+            desc, reason = SAFETY_LONG_DESC, SAFETY_LONG_REASON
+        else:
+            command = SAFETY_CMD % work
+            preview = [" " + command]
+            desc, reason = SAFETY_DESC, SAFETY_REASON % work
+        tid = self.tool_use("Bash", {"command": command, "description": desc})
+        mark = len(self.content)
+        self.blank()
+        self.add("● ", "  ", desc)
+        self.add("  ⎿  ", "     ", "$ " + command.split("\n")[0])
+        self.add("", "", "")
+        try:
+            secs = float(self.env.get("CCR_FAKE_AUTODENY") or 120)
+        except ValueError:
+            secs = 120.0
+        choice = yield ("dialog", Dialog("perm", tool="Bash", title="Bash command", tip=False, subtitle=desc,
+                                         preview=preview, question="Do you want to proceed?", options=["Yes", "No"],
+                                         v353=True, reason=reason, agent="general-purpose" if sub else None,
+                                         deny_at=None if sub else time.time() + secs))
+        del self.content[mark:]
+        note, self.amend_note = self.amend_note, None
+        first = command.split("\n")[0]
+        if choice == "autodeny":   # 倒数到 0：CLI 自动拒绝（真机 safety_autoblocked）
+            self.blank()
+            self.add("  ", "  ", "Did not run 1 call")
+            self.add(RES, "     ", "$ " + first)
+            self.add(RES, "     ", "Not run · permission denied")
+            self.add("     ", "     ", "│ Reason: " + SAFETY_DENIED)
+            self.write_tool_result(tid, SAFETY_DENIED + ".", True)
+            yield self.delay
+            paras = ["这条命令没有执行：安全检查的确认框没人处理，Claude Code 自动拒绝了（fake）。"]
+            for d in self.stream(paras):
+                yield d
+            self.finish(paras[0])
+            return
+        if choice == 1 and note:   # No + 说明：拒绝，本轮接着回复
+            self.blank()
+            self.add("  ", "  ", "Did not run 1 call")
+            self.add(RES, "     ", "$ " + first)
+            self.add(RES, "     ", "Not run · rejected")
+            self.write_amend_reject(tid, note)
+            yield self.delay
+            paras = ["收到你的说明：「%s」。这条命令没有执行（fake）。" % note]
+            for d in self.stream(paras):
+                yield d
+            self.finish(paras[0])
+            return
+        if choice is None or choice == 1:
+            self.blank()
+            self.add("  ", "  ", "Did not run 1 call")
+            self.add(RES, "     ", "$ " + first)
+            self.add(RES, "     ", "Interrupted · What should Claude do instead?")
+            self.rejected(tid)
+            return
+        self.write_tool_result(tid, "(fake：命令没有真正执行)", False, note=note)
+        self.blank()
+        self.add("  ", "  ", "Ran 1 shell command")
+        if note:
+            self.blank()
+            self.add_block("❯ ", "  ", note)
+        paras = ["已批准（fake：没有真正运行，什么都没删）。"] + (["收到你附带的说明：「%s」。" % note] if note else [])
+        yield self.delay
+        for d in self.stream(paras):
+            yield d
+        self.finish("\n\n".join(paras))
+
     def turn_write(self, msg):
         yield self.think
         path = os.path.join(self.cwd, WRITE_FILE)
@@ -1811,7 +1952,13 @@ class FakeClaude(object):
         for n in imgs:   # 真机：回显下面每张图一行 "  ⎿  [Image #N]"
             self.add(RES, "     ", "[Image #%d]" % n)
         self.write_user_text(text, prompt=True, images=imgs, source="queued" if queued else "typed")
-        if "/tool" in text:
+        if "/safetylong" in text:
+            gen = self.turn_safety(text, long=True)
+        elif "/safetysub" in text:
+            gen = self.turn_safety(text, sub=True)
+        elif "/safety" in text:
+            gen = self.turn_safety(text)
+        elif "/tool" in text:
             gen = self.turn_tool(text)
         elif "/write" in text:
             gen = self.turn_write(text)
@@ -2413,6 +2560,7 @@ class FakeClaude(object):
             while self.exit_code is None:
                 self.step_turn()
                 self.tick_background()
+                self.tick_dialog()
                 if self.dirty or self.turn is not None or self.last_frame is None:
                     self.draw(force=self.last_frame is None)
                     self.dirty = False

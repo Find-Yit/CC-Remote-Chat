@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import hashlib
 import importlib
 import inspect
 import itertools
@@ -453,15 +452,9 @@ def _screen_lines(text: Optional[str]) -> list:
 
 def _dialog_tail_guard(text: Optional[str]) -> Optional[dict]:
     """{"tail": {"n", "sha1"}}：对话框区域（起点到屏幕底部）的指纹；agent 在发 Enter 前重抓屏比对，
-    对话框哪怕被换成另一个也不会按下去。找不到对话框区域返回 None。"""
-    lines = _screen_lines(text)
-    if tui_parse._find_input_box(lines) is not None:
-        return None
-    ds = tui_parse._find_dialog_start(lines)
-    if ds is None:
-        return None
-    tail = lines[ds:]
-    return {"tail": {"n": len(tail), "sha1": hashlib.sha1("\n".join(tail).encode("utf-8", "replace")).hexdigest()}}
+    对话框哪怕被换成另一个也不会按下去。找不到对话框区域返回 None。区域与 parse_screen 相同（tui_parse.dialog_region：
+    含顶部被挤出屏幕的对话框）；sha1 前把自动拒绝的倒数换成固定占位（tui_parse.guard_tail_sha1，与 node_agent 逐字一致）。"""
+    return tui_parse.dialog_tail_guard(text)
 
 
 def _raw_line(text: Optional[str], stripped: str) -> Optional[str]:

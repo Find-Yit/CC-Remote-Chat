@@ -1054,7 +1054,10 @@ function dialogKey(d) {
   const ask = d.kind === 'question' ? [d.tabs, d.review, d.multi] : null;
   const lines = (d.kind === 'trust' || d.kind === 'generic' || d.kind === 'effort')
     ? (Array.isArray(d.lines) ? d.lines.map((l) => String(l).replace(/❯/g, ' ').trimEnd()) : []) : [];
-  return JSON.stringify([d.kind, d.title, d.tool, d.question, d.header, d.path, d.preview, d.hints, opts, d.kind === 'effort' ? null : lines, ask]);
+  // 权限框（CLI 2.1.353）：子代理来源、安全检查原因、顶部被挤出屏幕。**不含 auto_deny**：倒数每秒变，只在 updateAutoDeny 里改文字
+  //（重建卡片会打断「附说明…」输入框里的中文输入法）
+  const perm = d.kind === 'permission' ? [d.agent, d.reason, d.warning, !!d.clipped, d.more_above, !!d.auto_deny] : null;
+  return JSON.stringify([d.kind, d.title, d.tool, d.question, d.header, d.path, d.preview, d.hints, opts, d.kind === 'effort' ? null : lines, ask, perm]);
 }
 
 function renderDialogSlot(s) {
@@ -1093,9 +1096,34 @@ function renderDialogSlot(s) {
     v.dialogCard = card;
     if (hadFocus) { const inp = card.querySelector('.dlg-free-input, .dlg-amend-input'); if (inp && !inp.closest('[hidden]')) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); } }
   }
-  // 选中项（光标）只更新样式，不重建
+  // 选中项（光标）只更新样式，不重建；自动拒绝的倒数同样只改文字
   updateSelection(v.dialogCard, d);
+  updateAutoDeny(v.dialogCard, d);
   updatePending(s);
+}
+
+/** 秒 → "1:49"（null → ''） */
+export function fmtCountdown(sec) {
+  if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '';
+  const n = Math.floor(sec);
+  return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
+}
+
+/** 自动拒绝倒数的文案（CLI 2.1.353 主代理的安全检查框："⚠ Claude Code will automatically block this request in 1:49, …"） */
+export function autoDenyText(a) {
+  if (!a || typeof a !== 'object') return '';
+  const t = fmtCountdown(a.seconds);
+  return t ? 'Claude Code 将在 ' + t + ' 后自动拒绝（避免无人值守时一直卡着）'
+    : 'Claude Code 将在倒数结束后自动拒绝：' + String(a.text || '');
+}
+
+function updateAutoDeny(card, d) {
+  if (!card) return;
+  const el = card.querySelector('.dlg-autodeny-text');
+  if (!el) return;
+  const t = autoDenyText(d.auto_deny);
+  if (el.textContent !== t) el.textContent = t;
+  if (d.auto_deny && d.auto_deny.text) el.title = '终端原文：' + String(d.auto_deny.text);
 }
 
 function updateSelection(card, d) {
@@ -1229,11 +1257,23 @@ function permissionCard(s, d) {
   const last = opts.length - 1;
   const buttons = opts.map((o, k) => optButton(s, o, k === 0 ? 'primary' : (k === last && /^no\b/i.test(String(o.label))) ? 'deny' : ''));
   const am = amendControls(d, s.dialogUi, (index, text) => dialogAction(s, 'amend', index, text));
+  const clipped = !!d.clipped;
+  const tool = String(d.tool || d.title || '') || (clipped ? '工具调用（工具名在终端里超出了屏幕）' : '工具');
+  const more = Number.isInteger(d.more_above) && d.more_above > 0 ? d.more_above : 0;
   return dlgShell('permission', 'shield', '需要授权',
-    h('div', { class: 'dlg-sub' }, h('span', { class: 'tool-name' }, String(d.tool || d.title || '工具'))),
+    h('div', { class: 'dlg-sub' }, h('span', { class: 'tool-name' + (clipped && !d.tool ? ' muted' : '') }, tool),
+      d.agent ? h('span', { class: 'chip dlg-agent', title: '这个确认来自后台子代理（终端标题里的 "from the ' + String(d.agent) + ' agent"）' },
+        icon('agent'), '来自子代理 ' + String(d.agent)) : null),
+    clipped ? h('div', { class: 'dlg-clipped-note' }, icon('terminal'),
+      '终端里的确认框比屏幕高，顶部（工具名、命令开头）超出了终端，这里只显示看得到的部分；完整命令见上方的工具调用（子代理的在子代理抽屉里）') : null,
     desc ? h('div', { class: 'card-desc dlg-pre-wrap' }, desc) : null,
     d.tip ? h('div', { class: 'muted small-text dlg-pre-wrap' }, String(d.tip)) : null,
+    more && preview ? h('div', { class: 'dlg-more-above muted small-text' }, '↑ 上面还有 ' + more + ' 行') : null,
     preview ? h('pre', { class: 'tool-pre cmd dlg-preview' }, preview) : null,
+    more && !preview ? h('div', { class: 'dlg-more-above muted small-text' }, '↑ 上面还有 ' + more + ' 行') : null,
+    d.reason ? h('div', { class: 'dlg-reason' }, icon('shield'), h('span', null, h('b', null, '安全检查：'), String(d.reason))) : null,
+    d.warning ? h('div', { class: 'dlg-warning muted small-text dlg-pre-wrap' }, '⚠ ' + String(d.warning)) : null,
+    d.auto_deny ? h('div', { class: 'dlg-autodeny' }, icon('clock'), h('span', { class: 'dlg-autodeny-text', title: '终端原文：' + String(d.auto_deny.text || '') }, autoDenyText(d.auto_deny))) : null,
     d.question ? h('div', { class: 'dlg-question' }, String(d.question)) : null,
     am.note,
     am.opts(buttons),

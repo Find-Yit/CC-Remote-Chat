@@ -1,7 +1,7 @@
 """终端里的两组操作（只由用户点击触发，SPEC §4.2「审批时附带说明」「子代理：停止」）：
 
 1. **审批时附带说明**（CLI 2.1.332 权限框的 "Tab to amend"）：用户在权限卡片上点某个选项旁的「附说明…」、写好说明、确认后，
-   按序：核对对话框指纹 → 方向键选到该项（每步核对）→ 核对该项有 "Tab to amend" → Tab（guard：对话框区域没变）→ 核对出现
+   按序：核对对话框指纹 → 方向键选到该项（每步核对）→ 核对该项有 "Tab to amend"（2.1.353 起小写，大小写不敏感）→ Tab（guard：对话框区域没变）→ 核对出现
    说明输入（"Yes, <占位文字>"）→ 若有上次留下的说明，Ctrl+U 逐行清掉（每步 guard）→ 粘贴说明（guard）→ 核对说明完整进去了、
    连续两帧一致 → Enter（guard）。任何一步不对就停下报错，不再按键（**绝不按 Esc**：真机实测 Esc 会取消整个对话框 = 拒绝）。
 2. **停止子代理**（CLI 2.1.332 底部子代理列表：x = 停止选中的、输入框里 Ctrl+X Ctrl+K 两次 = 停止全部后台子代理）：
@@ -11,7 +11,6 @@
 
 纯函数（解析 / 对位）在上半部分，流程函数接收 SessionManager（session.py 里只有薄薄的转发）。
 """
-import hashlib
 import re
 import time
 from typing import Dict, List, Optional
@@ -71,14 +70,8 @@ def _base_dialog(d: dict, index: int, base: str) -> dict:
 
 
 def tail_guard(text: Optional[str]) -> Optional[dict]:
-    lines = tui_parse.screen_lines(text)
-    if tui_parse._find_input_box(lines) is not None:
-        return None
-    ds = tui_parse._find_dialog_start(lines)
-    if ds is None:
-        return None
-    tail = lines[ds:]
-    return {"tail": {"n": len(tail), "sha1": hashlib.sha1("\n".join(tail).encode("utf-8", "replace")).hexdigest()}}
+    """对话框区域的 guard（与 session._dialog_tail_guard 相同：tui_parse.dialog_tail_guard）。"""
+    return tui_parse.dialog_tail_guard(text)
 
 
 # ============================================================================ 纯函数：子代理列表
@@ -192,7 +185,7 @@ def amend(mgr, s, index, text, expect) -> dict:
         d = st.get("dialog")
         if not d or not S.fingerprint_matches(d, fp0, free) or tui_parse.selected_index(d) != index:
             raise changed
-        if tui_parse.AMEND_HINT not in (d.get("hints") or ""):
+        if not tui_parse.has_amend_hint(d.get("hints")):
             raise S.OpError("终端里这个选项没有「Tab to amend」提示，不能附带说明", code="amend_unsupported")
         mgr.notifier.user_acted(s.sid)
         mgr._user_engaged(s)

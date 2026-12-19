@@ -10,6 +10,7 @@ CLI 2.1.331 起 fullscreen 渲染器下右侧可能有 diff 面板（左栏 + "�
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from typing import Dict, List, Optional, Tuple
@@ -430,6 +431,80 @@ def _find_dialog_start(lines: List[str]) -> Optional[int]:
     return None
 
 
+
+# CLI 2.1.353：确认框比终端还高时（例如很长的 heredoc 命令），框的顶部（上横线、标题、描述、预览的上 ╌ 边）被挤出屏幕，
+# tmux 历史里也没有（CLI 重绘时清掉了）；选项与提示行之间多一行 " ↑ 38 more lines"（上面被藏掉的行数）。
+# 真机：fixtures/tui_screens_cli_2_1_353.ndjson 的 *_clipped。此时没有输入框、也找不到上横线，只能按看得见的部分解析。
+_MORE_LINES_RE = re.compile(r"^\s*↑\s*(\d+)\s+more lines?\s*$")
+_CANCEL_HINT_RE = re.compile(r"(?:^|·\s*)esc to cancel\s*(?:·|$)", re.I)
+CLIPPED_MIN_OPTS = 2
+
+
+def _clipped_dialog(lines: List[str]) -> bool:
+    """没有输入框、也找不到对话框起点时：整屏是不是一个顶部被挤出屏幕的对话框。条件（全部满足）：
+    最后一个非空行是提示行且含 "esc to cancel"（大小写不敏感）；它上面（跳过空行与 "↑ N more lines"）紧挨着
+    一组编号选项（从 1 起连续、至少 CLIPPED_MIN_OPTS 项、正好一项带 ❯；选项的缩进续行、提问框的 Next / Submit 行可夹在中间）；
+    选项块上面还有内容（问题 / 预览）。普通正文、忙碌时输入框被挤掉的画面（最后一行是模式行）都不满足。"""
+    body = _strip_blank_edges(list(lines))
+    hints, hidx = _hints_of(body)
+    if hidx < 0 or not _CANCEL_HINT_RE.search(hints):
+        return False
+    j = hidx - 1
+    while j >= 0 and (not body[j].strip() or _MORE_LINES_RE.match(body[j])):
+        j -= 1
+    nums: List[int] = []
+    sel = 0
+    while j >= 0 and body[j].strip():
+        m = _OPT_RE.match(body[j])
+        am = None if m else _ASK_ACTION_RE.match(body[j])
+        if m:
+            nums.append(int(m.group(3)))
+            sel += bool(m.group(2))
+        elif am:
+            sel += bool(am.group(1))      # 提问框不带编号的 Next / Submit（光标可以停在上面）
+        elif _indent(body[j]) < 3:        # 选项的缩进续行（描述 / 折行）可以夹在中间
+            break
+        j -= 1
+    nums.reverse()
+    if len(nums) < CLIPPED_MIN_OPTS or nums != list(range(1, len(nums) + 1)) or sel != 1:
+        return False
+    return any(l.strip() for l in body[:j + 1])
+
+
+def dialog_region(lines: List[str]) -> Optional[Tuple[int, bool]]:
+    """对话框区域 (起点行号, clipped)；屏幕底部是输入框（没有对话框）或认不出对话框 → None。
+    clipped=True：顶部被挤出屏幕的对话框（起点 = 0，整屏都是对话框，第一行不是上横线，不能丢）。
+    parse_screen、session._dialog_tail_guard、tuiact.tail_guard 共用（guard 的区域与解析的区域必须一致）。"""
+    if _find_input_box(lines) is not None:
+        return None
+    ds = _find_dialog_start(lines)
+    if ds is not None:
+        return ds, False
+    if _clipped_dialog(lines):
+        return 0, True
+    return None
+
+
+# 对话框区域的 guard（agent 发确认键前重抓屏、比对 "对话框起点到屏幕底" 的 sha1，见 node_agent.check_guard）。
+# CLI 2.1.353 主代理的安全检查框里有每秒倒数的一行 "⚠ Claude Code will automatically block this request in 1:49, …"：
+# 两端算 sha1 前都把倒数换成固定占位（其它字的变化仍会让 guard 失败）。**与 node_agent.G_COUNTDOWN_RE / tail_sha1 逐字一致**。
+GUARD_COUNTDOWN_RE = re.compile(r"^(\s*⚠\s.*?\bautomatically (?:block|deny|reject) this request in )[^,]*")
+
+
+def guard_tail_sha1(tail: List[str]) -> str:
+    return hashlib.sha1("\n".join(GUARD_COUNTDOWN_RE.sub(r"\1#", l) for l in tail).encode("utf-8", "replace")).hexdigest()
+
+
+def dialog_tail_guard(text: Optional[str]) -> Optional[dict]:
+    """{"tail": {"n", "sha1"}}：对话框区域（起点到屏幕底部，倒数规范化后）的指纹；找不到对话框区域 → None。"""
+    lines = screen_lines(text)
+    reg = dialog_region(lines)
+    if reg is None:
+        return None
+    tail = lines[reg[0]:]
+    return {"tail": {"n": len(tail), "sha1": guard_tail_sha1(tail)}}
+
+
 # --------------------------------------------------------------------------- 对话框
 def _parse_numbered_options(lines: List[str], cont_into: str) -> List[Dict]:
     """编号选项；缩进续行并入上一项（cont_into="desc" 或 "label"）。空行/分隔线终止续行。"""
@@ -488,12 +563,21 @@ def _parse_plain_options(lines: List[str]) -> List[Dict]:
     return out
 
 
+# 提示行：旧版首字母大写（"Esc to cancel · Tab to amend"），CLI 2.1.346 的提问框、2.1.353 的权限框是小写
+# （"tab to amend · esc to cancel"）。小写的要求 "键名 to 动作" 的写法；编号选项行（旧版有 "3. No, and tell Claude what to
+# do differently (esc)"）与 "↑ N more lines" 绝不是提示行。
+_HINT_KEY_RE = re.compile(r"\b(Esc|Enter|Tab)\b|↑|←")
+_HINT_KEY_LOWER_RE = re.compile(r"\b(?:esc|enter|tab|space|ctrl\+\w+)\s+to\s+\w", re.I)
+
+
 def _hints_of(lines: List[str]) -> Tuple[str, int]:
     for i in range(len(lines) - 1, -1, -1):
         t = lines[i].strip()
         if not t:
             continue
-        if re.search(r"\b(Esc|Enter|Tab)\b|↑|←", t) and (" · " in t or " to " in t):
+        if _OPT_RE.match(lines[i]) or _MORE_LINES_RE.match(t):
+            break
+        if (_HINT_KEY_RE.search(t) and (" · " in t or " to " in t)) or _HINT_KEY_LOWER_RE.search(t):
             return t, i
         break
     return "", -1
@@ -589,28 +673,98 @@ def _parse_effort(body: List[str], d: Dict) -> None:
     d["options"] = []
 
 
-def _parse_permission(body: List[str], d: Dict) -> None:
+# CLI 2.1.353 权限框的新内容（fixtures/tui_screens_cli_2_1_353.ndjson）：
+#   后台子代理触发时标题是 "Bash command · from the general-purpose agent"；
+#   内置安全检查（bypass 模式也弹）在预览下边框之后多一行 "│ Dangerous rm operation on …"（原因）；
+#   主代理的还有一行每秒倒数的 "⚠ Claude Code will automatically block this request in 1:49, to avoid holding up an
+#   unattended session"（约 2 分钟后 CLI 自动拒绝）。
+_FROM_AGENT_RE = re.compile(r"^(.*?)\s+·\s+from the (\S.*?) agent$")
+_AUTO_DENY_RE = re.compile(r"\bautomatically (?:block|deny|reject) this request in (\d+(?::\d{2}){1,2}|\d[\dhms ]*?)(?=,|\.|\s*$)",
+                           re.I)
+
+
+def _countdown_seconds(tok: str) -> Optional[int]:
+    tok = tok.strip()
+    if ":" in tok:
+        v = 0
+        for part in tok.split(":"):
+            v = v * 60 + int(part)
+        return v
+    d = parse_duration(tok)
+    return int(d) if d is not None else None
+
+
+def _perm_extras(lines: List[str]) -> Tuple[List[str], List[str], set]:
+    """问题之前的 "│ 原因" 行与 "⚠ 警告" 行（各自的缩进折行并进去）→ (原因列表, 警告列表, 用掉的行号)。"""
+    reasons: List[str] = []
+    warns: List[str] = []
+    used = set()
+    cur = None
+    cur_ind = 0
+    for i, raw in enumerate(lines):
+        t = raw.strip()
+        if not t:
+            cur = None
+            continue
+        if t.startswith("│"):
+            reasons.append(t[1:].strip())
+            cur, cur_ind = reasons, _indent(raw)
+        elif t.startswith("⚠"):
+            warns.append(t[1:].strip())
+            cur, cur_ind = warns, _indent(raw)
+        elif cur is not None and _indent(raw) > cur_ind:
+            cur[-1] = (cur[-1] + " " + t).strip()
+        else:
+            cur = None
+            continue
+        used.add(i)
+    return reasons, warns, used
+
+
+def _parse_permission(body: List[str], d: Dict, clipped: bool = False) -> None:
     d["kind"] = "permission"
     ne = [l for l in body if l.strip()]
-    d["tool"] = ne[0].strip() if ne else ""
-    d["title"] = d["tool"]
+    # clipped（顶部被挤出屏幕）：看不到标题 / 工具名 / 描述，第一行已经是预览中间的某一行
+    title = "" if clipped else (ne[0].strip() if ne else "")
+    d["title"] = title          # 原文（含 "· from the … agent"）：在对话框指纹里，前后端都在比
+    am = _FROM_AGENT_RE.match(title)
+    d["tool"] = am.group(1).strip() if am else title
+    d["agent"] = am.group(2).strip() if am else None
     q_idx = next((i for i, l in enumerate(body) if l.strip().startswith("Do you want to")), None)
     d["question"] = body[q_idx].strip() if q_idx is not None else ""
-    dashes = [i for i, l in enumerate(body) if _DASH_RE.match(l)]
+    q_end = q_idx if q_idx is not None else len(body)
+    dashes = [i for i, l in enumerate(body) if _DASH_RE.match(l) and i < q_end]
+    first = next((i for i, l in enumerate(body) if l.strip()), 0)
     preview: List[str] = []
     if len(dashes) >= 2:
         preview = body[dashes[0] + 1:dashes[1]]
-    elif q_idx is not None:
-        pass
+    elif clipped and dashes:
+        preview = body[first:dashes[0]]       # 预览的上 ╌ 边被挤出屏幕：从第一行到看得见的下边框
     preview = _strip_blank_edges(preview)
     if preview and all(l.startswith(" ") or not l for l in preview):
         preview = [l[1:] if l.startswith(" ") else l for l in preview]
     d["preview"] = preview
+    # 预览下边框之后、问题之前：安全检查原因 "│ …"、自动拒绝倒数 / 其它 "⚠ …"（没有预览时在标题与问题之间找）
+    x0 = dashes[-1] + 1 if dashes else (first if clipped else first + 1)
+    reasons, warns, used = _perm_extras(body[x0:q_end])
+    used = {x0 + i for i in used}
+    d["reason"] = " ".join(reasons)
+    auto = None
+    others = []
+    for w in warns:
+        m = _AUTO_DENY_RE.search(w)
+        if m and auto is None:
+            auto = {"text": w, "seconds": _countdown_seconds(m.group(1))}
+        else:
+            others.append(w)
+    d["auto_deny"] = auto
+    d["warning"] = " ".join(others)
     # 工具名与预览/问题之间的说明文字（含 Tip 段落）
-    first = next((i for i, l in enumerate(body) if l.strip()), 0)
-    end = dashes[0] if dashes else (q_idx if q_idx is not None else first + 1)
-    mid = [l.strip() for l in body[first + 1:end] if l.strip()]
     tip = ""
+    mid: List[str] = []
+    if not clipped:
+        end = dashes[0] if dashes else (q_idx if q_idx is not None else first + 1)
+        mid = [body[i].strip() for i in range(first + 1, end) if body[i].strip() and i not in used]
     if mid and mid[0].startswith("Tip:") and len(mid) >= 2:
         tip = " ".join(mid[:-1])
         mid = mid[-1:]
@@ -630,6 +784,12 @@ def _parse_permission(body: List[str], d: Dict) -> None:
 # 有文字的保留（"1. Yes, BBB"），回到该项时又处于输入状态。
 AMEND_PLACEHOLDERS = {"Yes": "and tell Claude what to do next", "No": "and tell Claude what to do differently"}
 AMEND_HINT = "Tab to amend"
+_AMEND_HINT_RE = re.compile(r"\btab to amend\b", re.I)   # 2.1.353 起提示行小写："tab to amend · esc to cancel"
+
+
+def has_amend_hint(hints: Optional[str]) -> bool:
+    """提示行里有没有 "Tab to amend"（大小写不敏感；tuiact 发 Tab 前也用它核对）。"""
+    return bool(_AMEND_HINT_RE.search(hints or ""))
 
 
 def _parse_amend(d: Dict) -> None:
@@ -645,7 +805,7 @@ def _parse_amend(d: Dict) -> None:
             cands.append((len(opts) - 1, "No"))
     d["amendable"] = [i for i, _ in cands]
     d["amend"] = None
-    hint = AMEND_HINT in (d.get("hints") or "")
+    hint = has_amend_hint(d.get("hints"))
     for i, base in ((0, "Yes"), (len(opts) - 1, "No")):
         if not opts or (i == 0 and base == "No"):
             continue
@@ -761,13 +921,23 @@ def _parse_trust(body: List[str], d: Dict) -> None:
     d["options"] = _parse_plain_options(body)
 
 
-def _parse_dialog(region: List[str]) -> Dict:
-    body = [l.rstrip() for l in region[1:]]  # 去掉顶边横线
+def _parse_dialog(region: List[str], clipped: bool = False) -> Dict:
+    """region = 对话框区域（dialog_region 的起点到屏幕底）。clipped=False：region[0] 是顶边横线，去掉；
+    clipped=True：顶部被挤出屏幕，region[0] 已经是框里的内容，不能丢（d["clipped"]=True）。"""
+    body = [l.rstrip() for l in (region if clipped else region[1:])]  # 去掉顶边横线
     body = _strip_blank_edges(body)
     if len(body) > 1 and _is_rule(body[-1]):
         body = _strip_blank_edges(body[:-1])   # 下边框（会话有名字时的 "──── 会话名 ─"，见 _find_dialog_start）
     hints, hidx = _hints_of(body)
     content = body[:hidx] if hidx >= 0 else body
+    # 选项与提示行之间的 "↑ N more lines"（框比终端高，上面藏掉的行数；CLI 2.1.353）：不进选项 / 续行 / 提示
+    more = None
+    k = len(content) - 1
+    while k >= 0 and not content[k].strip():
+        k -= 1
+    if k >= 0 and _MORE_LINES_RE.match(content[k]):
+        more = int(_MORE_LINES_RE.match(content[k]).group(1))
+        content = content[:k]
     d: Dict = {"kind": "generic", "title": "", "lines": body, "options": [], "hints": hints}
     stripped = [l.strip() for l in content]
     try:
@@ -780,7 +950,7 @@ def _parse_dialog(region: List[str]) -> Dict:
         elif _ask_head(content) and any(_OPT_RE.match(l) for l in content):
             _parse_ask(content, d, _ask_head(content))   # 在权限框之前：问题里也可能有 "Do you want to"
         elif any(s.startswith("Do you want to") for s in stripped) and any(_OPT_RE.match(l) for l in content):
-            _parse_permission(content, d)
+            _parse_permission(content, d, clipped)
         elif stripped and re.match(r"^[←→\s]*[☐☒✔✓■□]\s*\S", stripped[next(
                 (i for i, s in enumerate(stripped) if s), 0)]) and any(_OPT_RE.match(l) for l in content):
             _parse_question(content, d)
@@ -791,6 +961,10 @@ def _parse_dialog(region: List[str]) -> Dict:
              "options": [], "hints": hints}
         opts = _parse_numbered_options(content, "desc")
         d["options"] = opts or _parse_plain_options(content)
+    if clipped:
+        d["clipped"] = True
+    if more is not None:
+        d["more_above"] = more
     return d
 
 
@@ -1270,9 +1444,10 @@ def parse_screen(text: str) -> Dict:
         footer = lines[hi + 1:]
         content = lines[:lo]
     else:
-        ds = _find_dialog_start(lines)
-        if ds is not None:
-            res["dialog"] = _parse_dialog(lines[ds:])
+        reg = dialog_region(lines)
+        if reg is not None:
+            ds, clipped = reg
+            res["dialog"] = _parse_dialog(lines[ds:], clipped)
             content = lines[:ds]
         else:
             content = lines

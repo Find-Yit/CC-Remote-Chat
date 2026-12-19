@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import tempfile
+import time
 import unittest
 
 from ccr import fake_tui
@@ -426,6 +427,87 @@ class TurnTests(Base):
                      ["--permission-mode", "x"], ["--model"]):
             with self.assertRaises(SystemExit, msg=argv), contextlib.redirect_stderr(io.StringIO()):
                 self.app(argv)
+
+
+class Safety353Tests(Base):
+    """/safety、/safetylong、/safetysub：仿 CLI 2.1.353 的内置安全检查确认框（与真机 fixtures/tui_screens_cli_2_1_353.ndjson
+    同样的版式，解析结果的结构一致）；倒数到 0 自动拒绝；绝不执行命令。"""
+
+    def real(self, name):
+        for line in (FIX / "tui_screens_cli_2_1_353.ndjson").read_text(encoding="utf-8").splitlines():
+            d = json.loads(line)
+            if d.get("name") == name:
+                return d["plain"]
+        raise KeyError(name)
+
+    def open(self, kw, **env):
+        a = fake_tui.FakeClaude([], env=dict(self.env, **env), size=(200, 50), cwd=self.proj)
+        a.dialog = None   # 跳过信任框
+        a.submit("请执行 " + kw)
+        self.run_turn(a)
+        self.assertIsNotNone(a.dialog)
+        return a
+
+    def parse(self, a):
+        from ccr import tui_parse
+        return tui_parse.parse_screen("\n".join(self.frame(a)))
+
+    def shape(self, d):
+        keep = ("kind", "hints", "amendable", "amend", "clipped", "question")
+        return ({k: d.get(k) for k in keep}, [(o["label"], o["selected"]) for o in d["options"]],
+                bool(d.get("reason")), d.get("agent"), d.get("auto_deny") is not None, "more_above" in d, bool(d.get("tool")))
+
+    def test_layout_matches_real(self):
+        from ccr import tui_parse
+        for kw, name in (("/safety", "perm_safety_main"), ("/safetysub", "perm_safety_sub"),
+                         ("/safetylong", "perm_safety_main_clipped")):
+            a = self.open(kw)
+            d = self.parse(a)["dialog"]
+            r = tui_parse.parse_screen(self.real(name))["dialog"]
+            self.assertEqual(self.shape(d), self.shape(r), kw)
+            lines = self.frame(a)
+            self.assertEqual(lines[-1], " " + r["hints"], kw)      # 提示行就是最后一行（没有多余空行）
+        d = self.parse(self.open("/safetylong"))["dialog"]
+        self.assertEqual((d["clipped"], d["title"], d["description"]), (True, "", ""))
+        self.assertGreater(d["more_above"], 0)
+        self.assertTrue(all(x.startswith("│ ") for x in d["preview"]))
+        self.assertEqual(d["preview"][-1], "│ EOF")
+
+    def test_countdown_and_autodeny(self):
+        a = self.open("/safety", CCR_FAKE_AUTODENY="3")
+        d = self.parse(a)["dialog"]
+        self.assertIn(d["auto_deny"]["seconds"], (2, 3))
+        self.assertIn(" ⚠ Claude Code will automatically block this request in 0:0", "\n".join(self.frame(a)))
+        a.dialog.deny_at = time.time() - 0.01     # 倒数到 0（不按任何键）：CLI 自动拒绝
+        a.tick_dialog()
+        self.assertIsNone(a.dialog)
+        self.run_turn(a)
+        text = "\n".join(self.frame(a))
+        self.assertIn("Not run · permission denied", text)
+        self.assertIn("│ Reason: Permission for this command was denied by a built-in Claude Code safety check", text)
+        rows = self.transcript(a)
+        res = [c for r in rows if r.get("type") == "user" for c in (r["message"].get("content") or [])
+               if isinstance(c, dict) and c.get("type") == "tool_result"]
+        self.assertTrue(res and res[-1]["is_error"])
+        self.assertFalse(os.path.exists(os.path.join(self.proj, "pv")))
+
+    def test_sub_has_no_countdown(self):
+        a = self.open("/safetysub", CCR_FAKE_AUTODENY="0")
+        a.tick_dialog()
+        self.assertIsNotNone(a.dialog)        # 子代理的框没有倒数，不会自动拒绝
+
+    def test_yes_and_amend_in_clipped(self):
+        a = self.open("/safetylong")
+        a.on_key("Tab")
+        d = self.parse(a)["dialog"]
+        self.assertEqual(d["amend"], {"index": 0, "base": "Yes", "text": "", "placeholder": True})
+        self.assertEqual(d["hints"], "esc to cancel")
+        a.on_text("先备份")
+        a.on_key("Enter")
+        self.run_turn(a)
+        text = "\n".join(self.frame(a))
+        self.assertIn("Ran 1 shell command", text)
+        self.assertIn("收到你附带的说明：「先备份」", text)
 
 
 class InputTests(Base):
